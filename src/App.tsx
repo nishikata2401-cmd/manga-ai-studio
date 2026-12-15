@@ -41,12 +41,17 @@ function loadSavedSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (raw) {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      // Tự động nâng cấp nếu trình duyệt còn lưu model 2.x cũ
+      if (parsed.geminiModel?.startsWith('gemini-2')) {
+        parsed.geminiModel = 'gemini-4-hydrogen';
+      }
+      return parsed;
     }
   } catch {
     // Bỏ qua nếu localStorage lỗi
   }
-  return { ...DEFAULT_SETTINGS, geminiModel: 'gemini-2.5-flash' };
+  return { ...DEFAULT_SETTINGS, geminiModel: 'gemini-4-hydrogen' };
 }
 
 export default function App() {
