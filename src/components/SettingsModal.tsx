@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, Loader2, Server, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Eye, EyeOff, Loader2, RefreshCw, Server, X, XCircle } from 'lucide-react';
 import { AppSettings, MANGA_FONTS } from '../types/manga';
 
 interface SettingsModalProps {
@@ -8,6 +8,15 @@ interface SettingsModalProps {
   onChange: (next: AppSettings) => void;
   onClose: () => void;
 }
+
+const PRESET_MODELS = [
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Mặc định - Nhanh, có Free)' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Siêu nhanh, có Free)' },
+  { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon (Dịch mượt, suy luận sâu)' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon (Mạnh nhất)' },
+];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
@@ -19,7 +28,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [colabStatus, setColabStatus] = useState<'idle' | 'testing' | 'ok' | 'fail'>('idle');
   const [colabMsg, setColabMsg] = useState('');
 
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelMsg, setModelMsg] = useState('');
+
   if (!open) return null;
+
+  const fetchLiveModels = async () => {
+    const key = settings.geminiApiKey.trim();
+    if (!key) {
+      setModelMsg('Vui lòng nhập API Key trước.');
+      return;
+    }
+    setLoadingModels(true);
+    setModelMsg('');
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const list: string[] = (data.models || [])
+        .filter((m: { supportedGenerationMethods?: string[] }) =>
+          m.supportedGenerationMethods?.includes('generateContent')
+        )
+        .map((m: { name: string }) => m.name.replace(/^models\//, ''))
+        .filter((id: string) => id.includes('gemini'));
+
+      setFetchedModels(list);
+      setModelMsg(`Đã tìm thấy ${list.length} model khả dụng từ Key của bạn.`);
+      if (list.length > 0 && !list.includes(settings.geminiModel)) {
+        const preferred =
+          list.find((m) => m === 'gemini-4-hydrogen') ||
+          list.find((m) => m === 'gemini-3.5-flash-lite') ||
+          list[0];
+        onChange({ ...settings, geminiModel: preferred });
+      }
+    } catch (err) {
+      setModelMsg(`Lỗi tải model: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoadingModels(false);
+    }
+  };
 
   const testColab = async () => {
     const url = settings.colabUrl.trim().replace(/\/+$/, '');
@@ -31,12 +81,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setColabStatus('ok');
-      setColabMsg(`Kết nối tốt! Model: ${data.model || 'LaMa'} (${String(data.device || 'GPU').toUpperCase()})`);
+      setColabMsg(
+        `Kết nối tốt! Model: ${data.model || 'LaMa'} (${String(data.device || 'GPU').toUpperCase()})`
+      );
     } catch (err) {
       setColabStatus('fail');
       setColabMsg(err instanceof Error ? err.message : 'Không thể kết nối tới Colab.');
     }
   };
+
+  const allModelIds = Array.from(
+    new Set([...fetchedModels, ...PRESET_MODELS.map((m) => m.id)])
+  );
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -76,24 +132,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           {/* Gemini Model */}
-          <div>
-            <label className="block text-xs font-semibold text-zinc-300 mb-1">Model Gemini</label>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-zinc-300">Model Gemini</label>
+              <button
+                type="button"
+                onClick={fetchLiveModels}
+                disabled={loadingModels || !settings.geminiApiKey.trim()}
+                className="text-[11px] px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30 disabled:opacity-40 flex items-center gap-1"
+              >
+                {loadingModels ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3 h-3" />
+                )}
+                Lấy model từ Key
+              </button>
+            </div>
+
             <input
               type="text"
               list="gemini-models"
               value={settings.geminiModel}
               onChange={(e) => onChange({ ...settings, geminiModel: e.target.value })}
+              placeholder="VD: gemini-4-hydrogen"
               className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-lg text-zinc-100 focus:outline-none focus:border-indigo-500"
             />
             <datalist id="gemini-models">
-              <option value="gemini-2.5-flash" />
-              <option value="gemini-2.5-pro" />
-              <option value="gemini-2.0-flash" />
-              <option value="gemini-3.8-flash" />
+              {allModelIds.map((id) => (
+                <option key={id} value={id} />
+              ))}
             </datalist>
-            <p className="text-[11px] text-zinc-500 mt-1">
-              Gợi ý: dùng <b>gemini-2.5-flash</b> hoặc model Flash mới nhất từ Google AI Studio để quét OCR &amp; dịch nhanh, chuẩn.
-            </p>
+
+            {/* Nút chọn nhanh model mới nhất */}
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {(fetchedModels.length > 0 ? fetchedModels.slice(0, 8) : PRESET_MODELS.map((m) => m.id)).map(
+                (id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onChange({ ...settings, geminiModel: id })}
+                    className={`px-2 py-0.5 rounded text-[11px] border transition ${
+                      settings.geminiModel === id
+                        ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
+                        : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600'
+                    }`}
+                  >
+                    {id}
+                  </button>
+                )
+              )}
+            </div>
+
+            {modelMsg && <p className="text-[11px] text-emerald-400">{modelMsg}</p>}
           </div>
 
           {/* Google Colab URL */}
