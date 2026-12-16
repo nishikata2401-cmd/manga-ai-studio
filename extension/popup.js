@@ -10,6 +10,7 @@ const PRESET_MODELS = [
 let currentSettings = {};
 let currentTab = null;
 let currentHost = '';
+let vocabItems = [];
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,9 +18,39 @@ function sendBg(msg) {
   return new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function maskKey(k) {
   const s = String(k || '').trim();
   return s.length <= 12 ? s : `${s.slice(0, 7)}...${s.slice(-4)}`;
+}
+
+function speakText(text) {
+  if (!text || !('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(text)) u.lang = 'ja-JP';
+  else if (/[\uac00-\ud7af]/.test(text)) u.lang = 'ko-KR';
+  else u.lang = 'en-US';
+  u.rate = 0.95;
+  window.speechSynthesis.speak(u);
+}
+
+function openDictionary(text) {
+  const q = encodeURIComponent(text.trim());
+  if (!q) return;
+  const isJa = /[\u3040-\u30ff\u4e00-\u9faf]/.test(text);
+  chrome.tabs.create({
+    url: isJa
+      ? `https://jisho.org/search/${q}`
+      : `https://translate.google.com/?sl=auto&tl=vi&text=${q}&op=translate`,
+  });
 }
 
 async function sendToActiveTab(msg) {
@@ -31,7 +62,7 @@ async function sendToActiveTab(msg) {
       await chrome.scripting.executeScript({ target: { tabId: currentTab.id }, files: ['content.js'] });
       setTimeout(() => chrome.tabs.sendMessage(currentTab.id, msg).catch(() => {}), 250);
     } catch {
-      // Trang hệ thống chrome:// không cho tiêm script
+      // ignore chrome:// pages
     }
   }
 }
@@ -121,10 +152,89 @@ function renderModelChips(list) {
   });
 }
 
+function renderVocabList() {
+  $('lblVocabCount').textContent = String(vocabItems.length);
+  const query = ($('inpVocabSearch').value || '').trim().toLowerCase();
+  const filtered = query
+    ? vocabItems.filter((v) =>
+        [v.word, v.reading, v.meaning, v.note, v.contextOriginal, v.contextTranslated]
+          .join(' ')
+          .toLowerCase()
+          .includes(query)
+      )
+    : vocabItems;
+
+  const box = $('vocabList');
+  box.innerHTML = '';
+
+  if (filtered.length === 0) {
+    box.innerHTML = `<div style="text-align:center;color:#71717a;padding:30px 10px;line-height:1.5;">
+      ${
+        vocabItems.length === 0
+          ? 'Chưa có từ nào được lưu.<br/>Khi đọc truyện, hãy <b>tô đen từ hay</b> trên thẻ dịch (hoặc bấm nút <b>⭐</b> trên thẻ) để lưu lại đây!'
+          : 'Không tìm thấy từ nào khớp từ khóa.'
+      }
+    </div>`;
+    return;
+  }
+
+  filtered.forEach((item) => {
+    const card = document.createElement('div');
+    card.className = 'vocab-card';
+    card.innerHTML = `
+      <div class="row-between">
+        <div class="vocab-word">${escapeHtml(item.word)}</div>
+        <div class="vocab-tools">
+          <button class="vbtn" data-act="speak" title="Nghe phát âm">🔊</button>
+          <button class="vbtn" data-act="dict" title="Tra từ điển">🔍</button>
+          <button class="vbtn" data-act="copy" title="Copy từ">📋</button>
+          <button class="vbtn del" data-act="del" title="Xóa từ này">✕</button>
+        </div>
+      </div>
+      ${item.reading ? `<div class="vocab-read">${escapeHtml(item.reading)}</div>` : ''}
+      ${item.meaning ? `<div class="vocab-mean">${escapeHtml(item.meaning)}</div>` : ''}
+      ${item.note ? `<div class="vocab-note">💡 ${escapeHtml(item.note)}</div>` : ''}
+      ${
+        item.contextOriginal && item.contextOriginal !== item.word
+          ? `<div class="vocab-ctx">
+               <div>${escapeHtml(item.contextOriginal)}</div>
+               ${item.contextTranslated ? `<div style="color:#d4d4d8;margin-top:2px;">→ ${escapeHtml(item.contextTranslated)}</div>` : ''}
+             </div>`
+          : ''
+      }
+    `;
+
+    card.querySelector('[data-act="speak"]').onclick = () => speakText(item.word);
+    card.querySelector('[data-act="dict"]').onclick = () => openDictionary(item.word);
+    card.querySelector('[data-act="copy"]').onclick = (e) => {
+      void navigator.clipboard?.writeText(item.word);
+      e.currentTarget.textContent = '✓';
+      setTimeout(() => (e.currentTarget.textContent = '📋'), 1000);
+    };
+    card.querySelector('[data-act="del"]').onclick = async () => {
+      const res = await sendBg({ type: 'DELETE_VOCAB_ITEM', id: item.id });
+      if (res?.ok) {
+        vocabItems = res.vocab || [];
+        renderVocabList();
+      }
+    };
+
+    box.appendChild(card);
+  });
+}
+
 async function refreshStats() {
   const res = await sendBg({ type: 'GET_STORAGE_STATS' });
   if (res?.ok) {
-    $('lblStats').textContent = `${res.imgCount} trang • ${res.ctxCount} ngữ cảnh`;
+    $('lblStats').textContent = `${res.imgCount} trang • ${res.ctxCount} ngữ cảnh • ${res.vocabCount} từ`;
+  }
+}
+
+async function refreshVocab() {
+  const res = await sendBg({ type: 'GET_VOCAB_LIST' });
+  if (res?.ok) {
+    vocabItems = res.vocab || [];
+    renderVocabList();
   }
 }
 
@@ -165,20 +275,69 @@ async function init() {
   $('chkStudyNotes').checked = currentSettings.includeStudyNotes !== false;
   $('chkAutoScroll').checked = Boolean(currentSettings.autoTranslateOnScroll);
 
+  const cardW = currentSettings.defaultCardWidth ?? 420;
+  $('rngCardW').value = cardW;
+  $('lblCardW').textContent = String(cardW);
+
   $('inpBorderColor').value = currentSettings.highlightBorderColor || '#38bdf8';
   $('inpFillColor').value = currentSettings.highlightFillColor || '#38bdf8';
   $('rngBorderW').value = currentSettings.highlightBorderWidth ?? 2.5;
   $('lblBorderW').textContent = String(currentSettings.highlightBorderWidth ?? 2.5);
   $('rngFillOp').value = Math.round((currentSettings.highlightFillOpacity ?? 0.2) * 100);
   $('lblFillOp').textContent = String(Math.round((currentSettings.highlightFillOpacity ?? 0.2) * 100));
-  $('rngFontSize').value = currentSettings.cardFontSize ?? 13;
-  $('lblFontSize').textContent = String(currentSettings.cardFontSize ?? 13);
-  $('rngCardOp').value = Math.round((currentSettings.cardOpacity ?? 0.92) * 100);
-  $('lblCardOp').textContent = String(Math.round((currentSettings.cardOpacity ?? 0.92) * 100));
+  $('rngFontSize').value = currentSettings.cardFontSize ?? 16;
+  $('lblFontSize').textContent = String(currentSettings.cardFontSize ?? 16);
+  $('rngCardOp').value = Math.round((currentSettings.cardOpacity ?? 0.93) * 100);
+  $('lblCardOp').textContent = String(Math.round((currentSettings.cardOpacity ?? 0.93) * 100));
 
   renderKeys();
   renderModelChips(PRESET_MODELS);
-  await refreshStats();
+  await Promise.all([refreshStats(), refreshVocab()]);
+
+  // Chuyển Tab Cài đặt <-> Từ đã lưu
+  $('tabBtnSettings').onclick = () => {
+    $('tabBtnSettings').classList.add('active');
+    $('tabBtnVocab').classList.remove('active');
+    $('paneSettings').classList.remove('hidden');
+    $('paneVocab').classList.add('hidden');
+  };
+  $('tabBtnVocab').onclick = () => {
+    $('tabBtnVocab').classList.add('active');
+    $('tabBtnSettings').classList.remove('active');
+    $('paneVocab').classList.remove('hidden');
+    $('paneSettings').classList.add('hidden');
+    void refreshVocab();
+  };
+
+  $('inpVocabSearch').oninput = () => renderVocabList();
+
+  $('btnExportVocabCsv').onclick = () => {
+    if (vocabItems.length === 0) return;
+    const esc = (s) => `"${String(s || '').replace(/"/g, '""')}"`;
+    const rows = [
+      ['Tu_Goc', 'Phien_Am', 'Nghia_Tieng_Viet', 'Ghi_Chu', 'Cau_Goc', 'Cau_Dich'].join(','),
+      ...vocabItems.map((v) =>
+        [v.word, v.reading, v.meaning, v.note, v.contextOriginal, v.contextTranslated].map(esc).join(',')
+      ),
+    ];
+    const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `MangaAI_TuVung_${Date.now()}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  $('btnClearVocab').onclick = async () => {
+    if (!confirm('Xóa toàn bộ danh sách từ vựng đã lưu?')) return;
+    const res = await sendBg({ type: 'CLEAR_VOCAB_LIST' });
+    if (res?.ok) {
+      vocabItems = [];
+      renderVocabList();
+      await refreshStats();
+    }
+  };
 
   const flushNewKeysInput = () => {
     const raw = $('inpNewKeys').value || '';
@@ -221,6 +380,12 @@ async function init() {
   $('chkNoMayTao').onchange = (e) => savePatch({ strictNoMayTao: e.target.checked });
   $('chkStudyNotes').onchange = (e) => savePatch({ includeStudyNotes: e.target.checked });
   $('chkAutoScroll').onchange = (e) => savePatch({ autoTranslateOnScroll: e.target.checked });
+
+  $('rngCardW').oninput = (e) => {
+    const v = Number(e.target.value);
+    $('lblCardW').textContent = String(v);
+    savePatch({ defaultCardWidth: v });
+  };
 
   $('inpBorderColor').oninput = (e) => savePatch({ highlightBorderColor: e.target.value });
   $('inpFillColor').oninput = (e) => savePatch({ highlightFillColor: e.target.value });
@@ -284,7 +449,7 @@ async function init() {
     try {
       const data = JSON.parse(await file.text());
       await sendBg({ type: 'IMPORT_ALL_CACHE', data });
-      await refreshStats();
+      await Promise.all([refreshStats(), refreshVocab()]);
       $('saveMsg').textContent = '✓ Đã nạp dữ liệu sao lưu thành công!';
     } catch {
       $('saveMsg').textContent = 'File JSON không hợp lệ.';
@@ -293,10 +458,10 @@ async function init() {
   };
 
   $('btnClearCache').onclick = async () => {
-    if (!confirm('Xóa toàn bộ bản dịch và ngữ cảnh đã lưu trong Extension?')) return;
+    if (!confirm('Xóa toàn bộ bản dịch trang & ngữ cảnh đã lưu (không xóa sổ từ vựng)?')) return;
     await sendBg({ type: 'CLEAR_ALL_CACHE' });
     await refreshStats();
-    $('saveMsg').textContent = 'Đã xóa sạch bộ nhớ lưu.';
+    $('saveMsg').textContent = 'Đã xóa bộ nhớ đệm trang truyện.';
   };
 }
 
