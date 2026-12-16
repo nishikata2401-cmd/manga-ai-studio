@@ -27,7 +27,6 @@ const SAFETY_BLOCK_NONE = [
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
 ];
 
-// Quản lý rule gắn Referer để vượt chặn hotlink 403 trên các trang truyện
 const refererRuleMap = new Map();
 let nextRuleId = 2001;
 
@@ -65,7 +64,7 @@ async function ensureRefererRule(imageUrl, pageUrl) {
       ],
     });
   } catch {
-    // Bỏ qua nếu URL đặc biệt
+    // ignore
   }
 }
 
@@ -107,7 +106,6 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-/** Tải ảnh vượt CORS + vượt chặn hotlink Referer trên mọi trang web */
 async function fetchAndCompressImage(imageUrl, pageUrl, maxDim = 1280, quality = 0.8) {
   await ensureRefererRule(imageUrl, pageUrl);
 
@@ -118,7 +116,6 @@ async function fetchAndCompressImage(imageUrl, pageUrl, maxDim = 1280, quality =
     res = null;
   }
 
-  // Nếu bị lỗi với credentials: include -> thử lại không kèm cookie
   if (!res || !res.ok) {
     try {
       res = await fetch(imageUrl, { credentials: 'omit' });
@@ -413,6 +410,102 @@ Quy tắc:
   return { blocks, switchedNotice };
 }
 
+/**
+ * Chụp trực tiếp vùng người dùng vừa kéo khung chữ nhật hoặc vẽ khoanh tự do (Lasso) trên màn hình
+ * -> Cắt đúng hình vẽ (che trắng bên ngoài nếu là Lasso) -> OCR & Dịch siêu tốc bằng Gemini!
+ */
+async function handleTranslateRegion(msg, sender) {
+  const settings = await getSettings();
+  const winId = sender?.tab?.windowId ?? null;
+  const screenshotUrl = await chrome.tabs.captureVisibleTab(winId, {
+    format: 'jpeg',
+    quality: 92,
+  });
+
+  const shotRes = await fetch(screenshotUrl);
+  const shotBlob = await shotRes.blob();
+  const bitmap = await createImageBitmap(shotBlob);
+
+  const scaleX = bitmap.width / Math.max(1, msg.viewportWidth || bitmap.width);
+  const scaleY = bitmap.height / Math.max(1, msg.viewportHeight || bitmap.height);
+
+  const crop = msg.cropRect;
+  const sx = Math.max(0, Math.round(crop.x * scaleX));
+  const sy = Math.max(0, Math.round(crop.y * scaleY));
+  const sw = Math.min(bitmap.width - sx, Math.max(10, Math.round(crop.w * scaleX)));
+  const sh = Math.min(bitmap.height - sy, Math.max(10, Math.round(crop.h * scaleY)));
+
+  const maxOut = 1280;
+  const outScale = Math.max(sw, sh) > maxOut ? maxOut / Math.max(sw, sh) : 1;
+  const outW = Math.max(1, Math.round(sw * outScale));
+  const outH = Math.max(1, Math.round(sh * outScale));
+
+  const canvas = new OffscreenCanvas(outW, outH);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+
+  // Nếu là chế độ vẽ khoanh tự do (Lasso): cắt đúng theo đường nét người dùng vẽ để không dính chữ xung quanh!
+  if (msg.mode === 'lasso' && Array.isArray(msg.points) && msg.points.length >= 3) {
+    ctx.save();
+    ctx.beginPath();
+    msg.points.forEach((pt, idx) => {
+      const px = (pt.x - crop.x) * scaleX * outScale;
+      const py = (pt.y - crop.y) * scaleY * outScale;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.clip();
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outW, outH);
+    ctx.restore();
+  } else {
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outW, outH);
+  }
+  bitmap.close();
+
+  const outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 });
+  const base64 = arrayBufferToBase64(await outBlob.arrayBuffer());
+
+  const ctxBlock = buildContextPromptBlock(settings, msg.storyContext || null);
+  const studyFields = settings.includeStudyNotes
+    ? `"reading":"phiên âm hiragana/pinyin (để trống nếu là tiếng Anh)","notes":"ghi chú ngữ pháp/từ vựng cực ngắn (để trống nếu đơn giản)"`
+    : `"reading":"","notes":""`;
+
+  const prompt = `Bạn là chuyên gia OCR và dịch thuật truyện tranh sang ${settings.targetLang}.
+Hãy đọc CHÍNH XÁC toàn bộ đoạn văn bản nằm trong ảnh cắt nhỏ này và dịch tự nhiên sang ${settings.targetLang}.
+${ctxBlock}
+Trả về DUY NHẤT 1 JSON object:
+{
+  "originalText": "Văn bản gốc OCR đầy đủ (nối thành câu tự nhiên, không chèn furigana thừa)",
+  "translatedText": "Bản dịch sang ${settings.targetLang}",
+  ${studyFields}
+}
+Quy tắc:
+1. Phong cách: ${settings.translationStyle}
+2. TUYỆT ĐỐI KHÔNG dùng dấu ** hay __ trong câu trả lời.
+3. Nếu hoàn toàn không thấy chữ nào trong vùng chọn, đặt "originalText": "" và "translatedText": "(Không tìm thấy chữ trong vùng đã chọn)".`;
+
+  const { text: raw, switchedNotice } = await callGeminiWithFailover(
+    settings,
+    [{ text: prompt }, { inline_data: { mime_type: 'image/jpeg', data: base64 } }],
+    { temperature: 0.2, fastMode: true, maxOutputTokens: 1500 }
+  );
+
+  const parsed = parseJsonSafely(raw, false);
+  return {
+    switchedNotice,
+    result: {
+      originalText: stripMarkdownArtifacts(parsed.originalText || parsed.o || ''),
+      reading: stripMarkdownArtifacts(parsed.reading || parsed.r || ''),
+      translatedText: stripMarkdownArtifacts(
+        parsed.translatedText || parsed.t || '(Không tìm thấy chữ trong vùng đã chọn)'
+      ),
+      notes: stripMarkdownArtifacts(parsed.notes || parsed.n || ''),
+    },
+  };
+}
+
 async function handleScanContextBatch(msg) {
   const settings = await getSettings();
   const genre = getGenrePreset(settings.genre);
@@ -513,7 +606,7 @@ QUY TẮC: TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown! Chỉ trả JSON h
   };
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
       case 'GET_INIT_DATA': {
@@ -578,6 +671,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       case 'TRANSLATE_IMAGE':
         return await handleTranslateImage(msg);
+
+      case 'TRANSLATE_REGION':
+        return await handleTranslateRegion(msg, sender);
 
       case 'SCAN_CONTEXT_BATCH':
         return await handleScanContextBatch(msg);
