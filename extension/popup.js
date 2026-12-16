@@ -17,19 +17,92 @@ function sendBg(msg) {
   return new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
 }
 
+function maskKey(k) {
+  const s = String(k || '').trim();
+  return s.length <= 12 ? s : `${s.slice(0, 7)}...${s.slice(-4)}`;
+}
+
 async function sendToActiveTab(msg) {
   if (!currentTab?.id) return;
   try {
     await chrome.tabs.sendMessage(currentTab.id, msg);
   } catch {
-    // Nếu tab mở trước khi cài Extension -> tiêm script ngay lập tức
     try {
       await chrome.scripting.executeScript({ target: { tabId: currentTab.id }, files: ['content.js'] });
       setTimeout(() => chrome.tabs.sendMessage(currentTab.id, msg).catch(() => {}), 250);
     } catch {
-      // Trang hệ thống chrome:// không cho tiêm script
+      // ignore chrome:// pages
     }
   }
+}
+
+let saveTimer = null;
+function savePatch(patch, immediate = false) {
+  currentSettings = { ...currentSettings, ...patch };
+  clearTimeout(saveTimer);
+  const run = async () => {
+    const res = await sendBg({ type: 'SAVE_SETTINGS', settings: currentSettings });
+    if (res?.settings) currentSettings = res.settings;
+    await sendToActiveTab({ type: 'SETTINGS_UPDATED', settings: currentSettings });
+    $('saveMsg').textContent = '✓ Đã tự động lưu cài đặt';
+    setTimeout(() => {
+      $('saveMsg').textContent = '';
+    }, 1500);
+  };
+  if (immediate) void run();
+  else saveTimer = setTimeout(() => void run(), 150);
+}
+
+function renderKeys() {
+  const keys = Array.isArray(currentSettings.geminiApiKeys) ? currentSettings.geminiApiKeys : [];
+  const activeIdx = keys.length > 0 ? Math.min(currentSettings.activeApiKeyIndex || 0, keys.length - 1) : 0;
+
+  $('lblKeyCount').textContent = String(keys.length);
+  const listEl = $('keyList');
+  listEl.innerHTML = '';
+
+  if (keys.length === 0) {
+    listEl.innerHTML =
+      '<div style="font-size:11px;color:#fbbf24;">Chưa có API Key. Hãy dán Key vào ô trên rồi bấm + Thêm.</div>';
+    return;
+  }
+
+  keys.forEach((k, idx) => {
+    const isActive = idx === activeIdx;
+    const row = document.createElement('div');
+    row.className = `key-item ${isActive ? 'active' : ''}`;
+
+    const mainBtn = document.createElement('button');
+    mainBtn.className = 'key-main';
+    mainBtn.title = 'Click để đặt làm Key chạy ưu tiên';
+    mainBtn.innerHTML = `
+      <span style="color:#a1a1aa;font-weight:700;">#${idx + 1}</span>
+      <span class="key-code">${maskKey(k)}</span>
+      ${isActive ? '<span class="key-tag">Đang dùng</span>' : ''}
+    `;
+    mainBtn.onclick = () => {
+      savePatch({ geminiApiKeys: keys, activeApiKeyIndex: idx, geminiApiKey: keys[idx] }, true);
+      renderKeys();
+    };
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'key-del';
+    delBtn.textContent = '✕';
+    delBtn.title = 'Xóa Key này';
+    delBtn.onclick = () => {
+      const next = keys.filter((_, i) => i !== idx);
+      const nextIdx = idx < activeIdx ? activeIdx - 1 : Math.min(activeIdx, Math.max(0, next.length - 1));
+      savePatch(
+        { geminiApiKeys: next, activeApiKeyIndex: nextIdx, geminiApiKey: next[nextIdx] || '' },
+        true
+      );
+      renderKeys();
+    };
+
+    row.appendChild(mainBtn);
+    row.appendChild(delBtn);
+    listEl.appendChild(row);
+  });
 }
 
 function renderModelChips(list) {
@@ -46,20 +119,6 @@ function renderModelChips(list) {
     };
     box.appendChild(btn);
   });
-}
-
-let saveTimer = null;
-function savePatch(patch) {
-  currentSettings = { ...currentSettings, ...patch };
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    await sendBg({ type: 'SAVE_SETTINGS', settings: currentSettings });
-    await sendToActiveTab({ type: 'SETTINGS_UPDATED', settings: currentSettings });
-    $('saveMsg').textContent = '✓ Đã tự động lưu cài đặt';
-    setTimeout(() => {
-      $('saveMsg').textContent = '';
-    }, 1500);
-  }, 150);
 }
 
 async function refreshStats() {
@@ -91,7 +150,6 @@ async function init() {
 
   $('chkAutoDomain').checked = Boolean(currentHost && autoDomains.includes(currentHost));
 
-  // Đổ danh sách thể loại
   const selGenre = $('selGenre');
   selGenre.innerHTML = '';
   genres.forEach((g) => {
@@ -101,8 +159,6 @@ async function init() {
     selGenre.appendChild(opt);
   });
 
-  // Gán giá trị hiện tại
-  $('inpApiKey').value = currentSettings.geminiApiKey || '';
   $('inpModel').value = currentSettings.geminiModel || 'gemini-4-hydrogen';
   selGenre.value = currentSettings.genre || 'general';
   $('chkNoMayTao').checked = currentSettings.strictNoMayTao !== false;
@@ -120,10 +176,10 @@ async function init() {
   $('rngCardOp').value = Math.round((currentSettings.cardOpacity ?? 0.92) * 100);
   $('lblCardOp').textContent = String(Math.round((currentSettings.cardOpacity ?? 0.92) * 100));
 
+  renderKeys();
   renderModelChips(PRESET_MODELS);
   await refreshStats();
 
-  // Sự kiện
   $('btnToggleHud').onclick = async () => {
     await sendToActiveTab({ type: 'TOGGLE_HUD' });
     window.close();
@@ -132,12 +188,28 @@ async function init() {
   $('chkAutoDomain').onchange = async () => {
     if (!currentHost) return;
     const res = await sendBg({ type: 'TOGGLE_AUTO_DOMAIN', hostname: currentHost });
-    if (res?.enabled) {
-      await sendToActiveTab({ type: 'ACTIVATE_HUD' });
-    }
+    if (res?.enabled) await sendToActiveTab({ type: 'ACTIVATE_HUD' });
   };
 
-  $('inpApiKey').oninput = (e) => savePatch({ geminiApiKey: e.target.value.trim() });
+  $('btnAddKeys').onclick = () => {
+    const raw = $('inpNewKeys').value || '';
+    const parsed = raw
+      .split(/[\n,\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 10);
+    if (parsed.length === 0) return;
+
+    const existing = Array.isArray(currentSettings.geminiApiKeys) ? currentSettings.geminiApiKeys : [];
+    const merged = Array.from(new Set([...existing, ...parsed]));
+    const nextIdx = existing.length === 0 ? 0 : currentSettings.activeApiKeyIndex || 0;
+    $('inpNewKeys').value = '';
+    savePatch(
+      { geminiApiKeys: merged, activeApiKeyIndex: nextIdx, geminiApiKey: merged[nextIdx] || '' },
+      true
+    );
+    renderKeys();
+  };
+
   $('inpModel').oninput = (e) => savePatch({ geminiModel: e.target.value.trim() });
   selGenre.onchange = (e) => savePatch({ genre: e.target.value });
   $('chkNoMayTao').onchange = (e) => savePatch({ strictNoMayTao: e.target.checked });
@@ -168,15 +240,15 @@ async function init() {
   };
 
   $('btnFetchModels').onclick = async () => {
-    const key = $('inpApiKey').value.trim();
-    if (!key) {
+    const keys = Array.isArray(currentSettings.geminiApiKeys) ? currentSettings.geminiApiKeys : [];
+    if (keys.length === 0) {
       $('modelMsg').className = 'msg err';
-      $('modelMsg').textContent = 'Nhập API Key trước!';
+      $('modelMsg').textContent = 'Hãy thêm ít nhất 1 API Key trước!';
       return;
     }
     $('modelMsg').className = 'msg';
     $('modelMsg').textContent = 'Đang quét model từ Google...';
-    const res = await sendBg({ type: 'FETCH_MODELS', apiKey: key });
+    const res = await sendBg({ type: 'FETCH_MODELS' });
     if (res?.ok && res.models?.length) {
       renderModelChips(res.models);
       $('modelMsg').textContent = `Tìm thấy ${res.models.length} model khả dụng.`;
