@@ -27,9 +27,27 @@ const SAFETY_BLOCK_NONE = [
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
 ];
 
+function getAllApiKeys(settings) {
+  const list = Array.isArray(settings.geminiApiKeys) ? [...settings.geminiApiKeys] : [];
+  if (settings.geminiApiKey?.trim() && !list.includes(settings.geminiApiKey.trim())) {
+    list.unshift(settings.geminiApiKey.trim());
+  }
+  return Array.from(new Set(list.map((k) => String(k).trim()).filter(Boolean)));
+}
+
+function maskKey(k) {
+  const s = String(k || '').trim();
+  return s.length <= 12 ? s : `${s.slice(0, 7)}...${s.slice(-4)}`;
+}
+
 async function getSettings() {
   const res = await chrome.storage.local.get(KEY_SETTINGS);
-  return { ...DEFAULT_SETTINGS, ...(res[KEY_SETTINGS] || {}) };
+  const merged = { ...DEFAULT_SETTINGS, ...(res[KEY_SETTINGS] || {}) };
+  const keys = getAllApiKeys(merged);
+  merged.geminiApiKeys = keys;
+  merged.activeApiKeyIndex = keys.length > 0 ? Math.min(merged.activeApiKeyIndex || 0, keys.length - 1) : 0;
+  merged.geminiApiKey = keys[merged.activeApiKeyIndex] || '';
+  return merged;
 }
 
 async function getAutoDomains() {
@@ -47,7 +65,6 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-/** Tải ảnh vượt CORS từ bất kỳ URL nào và nén xuống JPEG chuẩn tốc độ cao bằng OffscreenCanvas */
 async function fetchAndCompressImage(imageUrl, maxDim = 1280, quality = 0.8) {
   const res = await fetch(imageUrl, { credentials: 'include' });
   if (!res.ok) throw new Error(`Không tải được ảnh (${res.status}).`);
@@ -88,7 +105,7 @@ async function prepareImagePart(payload, maxDim = 1280, quality = 0.8) {
   throw new Error('Không tìm thấy dữ liệu ảnh.');
 }
 
-async function callGeminiRaw(apiKey, model, parts, options = {}) {
+async function callSingleKey(apiKey, model, parts, options = {}) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -112,13 +129,22 @@ async function callGeminiRaw(apiKey, model, parts, options = {}) {
     };
   };
 
-  let res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(makePayload(true, true)),
-  });
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(makePayload(true, true)),
+    });
+  } catch (netErr) {
+    return { retryable: true, error: `Lỗi mạng: ${netErr?.message || netErr}` };
+  }
 
   if (res.status === 400) {
+    const firstErr = await res.text();
+    if (/API_KEY_INVALID|API key not valid/i.test(firstErr)) {
+      return { retryable: true, error: 'Key không hợp lệ (API_KEY_INVALID).' };
+    }
     res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -128,24 +154,78 @@ async function callGeminiRaw(apiKey, model, parts, options = {}) {
 
   if (!res.ok) {
     const errText = await res.text();
-    if (res.status === 429) throw new Error('Hết hạn mức API tạm thời (429). Đợi vài giây hoặc đổi model.');
-    if (res.status === 404) throw new Error(`Model "${model}" không tồn tại. Bấm "Lấy model" trong Popup.`);
-    throw new Error(`Lỗi Gemini (${res.status}): ${errText.slice(0, 220)}`);
+    const retryable =
+      [401, 403, 429, 500, 503].includes(res.status) ||
+      /API_KEY|QUOTA|RESOURCE_EXHAUSTED|PERMISSION_DENIED|RATE_LIMIT/i.test(errText);
+
+    if (res.status === 429) return { retryable: true, error: 'Hết hạn mức (429).' };
+    if (res.status === 401 || res.status === 403) return { retryable: true, error: `Key bị từ chối (${res.status}).` };
+    if (res.status === 404) {
+      return { retryable: false, error: `Model "${model}" không tồn tại. Bấm "Lấy model" trong Popup.` };
+    }
+    return { retryable, error: `Lỗi Gemini (${res.status}): ${errText.slice(0, 200)}` };
   }
 
   const data = await res.json();
   if (data?.promptFeedback?.blockReason) {
-    throw new Error(`Bị bộ lọc Google chặn (${data.promptFeedback.blockReason}). Thử đổi model khác.`);
+    return { retryable: false, error: `Bị bộ lọc Google chặn (${data.promptFeedback.blockReason}). Thử đổi model khác.` };
   }
   const cand = data?.candidates?.[0];
   if (!cand?.content?.parts?.length) {
-    throw new Error(`Không có nội dung trả về (${cand?.finishReason || 'BLOCKED'}). Thử đổi model khác.`);
+    return { retryable: false, error: `Không có nội dung trả về (${cand?.finishReason || 'BLOCKED'}).` };
   }
-  return cand.content.parts
+  const text = cand.content.parts
     .filter((p) => !p.thought && typeof p.text === 'string')
     .map((p) => p.text)
     .join('')
     .trim();
+
+  return { text };
+}
+
+/** Tự động xoay vòng toàn bộ API Key đã lưu khi Key đang dùng gặp lỗi */
+async function callGeminiWithFailover(settings, parts, options = {}) {
+  const keys = getAllApiKeys(settings);
+  if (keys.length === 0) {
+    throw new Error('Chưa có Gemini API Key! Bấm vào biểu tượng Extension để thêm Key.');
+  }
+
+  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
+  const startIdx = ((settings.activeApiKeyIndex || 0) % keys.length + keys.length) % keys.length;
+  const errors = [];
+
+  for (let attempt = 0; attempt < keys.length; attempt++) {
+    const idx = (startIdx + attempt) % keys.length;
+    const key = keys[idx];
+    const result = await callSingleKey(key, model, parts, options);
+
+    if (result.text !== undefined) {
+      let switchedNotice = '';
+      if (attempt > 0) {
+        // Tự động lưu Key mới đang chạy tốt thành Key ưu tiên cho các lần dịch sau
+        const nextSettings = {
+          ...settings,
+          geminiApiKeys: keys,
+          activeApiKeyIndex: idx,
+          geminiApiKey: key,
+        };
+        await chrome.storage.local.set({ [KEY_SETTINGS]: nextSettings });
+        switchedNotice = `Key cũ lỗi → tự chuyển sang Key #${idx + 1}/${keys.length} (${maskKey(key)})`;
+      }
+      return { text: result.text, switchedNotice };
+    }
+
+    errors.push(`Key #${idx + 1} (${maskKey(key)}): ${result.error}`);
+    if (!result.retryable) {
+      throw new Error(result.error);
+    }
+  }
+
+  throw new Error(
+    keys.length > 1
+      ? `Tất cả ${keys.length} API Key đều lỗi: ${errors.join(' | ')}`
+      : errors[0] || 'Lỗi Gemini API.'
+  );
 }
 
 function parseJsonSafely(raw, expectArray) {
@@ -201,12 +281,7 @@ function buildContextPromptBlock(settings, ctx) {
 
 async function handleTranslateImage(msg) {
   const settings = await getSettings();
-  if (!settings.geminiApiKey.trim()) {
-    throw new Error('Chưa nhập Gemini API Key! Hãy bấm vào biểu tượng Extension trên thanh Chrome để cài đặt.');
-  }
-
   const inlineData = await prepareImagePart(msg, 1280, 0.8);
-  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
   const ctxBlock = buildContextPromptBlock(settings, msg.storyContext || null);
   const prevBlock =
     msg.prevContextLines?.length > 0
@@ -232,9 +307,8 @@ Quy tắc:
 6. Kiểm tra lại toàn bộ trường "t": cấm "mày/tao" giữa nam và nữ.
 7. Nếu ảnh không có thoại, trả về [].`;
 
-  const raw = await callGeminiRaw(
-    settings.geminiApiKey.trim(),
-    model,
+  const { text: raw, switchedNotice } = await callGeminiWithFailover(
+    settings,
     [{ text: prompt }, { inline_data: inlineData }],
     { temperature: 0.25, fastMode: true, maxOutputTokens: 4096 }
   );
@@ -264,20 +338,17 @@ Quy tắc:
       };
     });
 
-  // Tự động lưu vĩnh viễn bản dịch theo cacheKey (URL ảnh) để mở lại không phải dịch lại!
   if (msg.cacheKey) {
     await chrome.storage.local.set({
       [`${PREFIX_IMG}${msg.cacheKey}`]: { blocks, updatedAt: Date.now() },
     });
   }
 
-  return { blocks };
+  return { blocks, switchedNotice };
 }
 
 async function handleScanContextBatch(msg) {
   const settings = await getSettings();
-  if (!settings.geminiApiKey.trim()) throw new Error('Chưa nhập Gemini API Key.');
-  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
   const genre = getGenrePreset(settings.genre);
   const existing = msg.existingContext || null;
 
@@ -309,11 +380,11 @@ QUY TẮC: TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown! Chỉ trả JSON h
       const inlineData = await prepareImagePart(item, 768, 0.65);
       parts.push({ inline_data: inlineData });
     } catch {
-      // bỏ qua ảnh lỗi lẻ
+      // skip
     }
   }
 
-  const raw = await callGeminiRaw(settings.geminiApiKey.trim(), model, parts, {
+  const { text: raw, switchedNotice } = await callGeminiWithFailover(settings, parts, {
     temperature: 0.2,
     fastMode: true,
     maxOutputTokens: 4096,
@@ -363,6 +434,7 @@ QUY TẮC: TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown! Chỉ trả JSON h
   });
 
   return {
+    switchedNotice,
     context: {
       summary: stripMarkdownArtifacts(parsed.summary || existing?.summary || ''),
       progressionSummary: stripMarkdownArtifacts(parsed.progressionSummary || existing?.progressionSummary || ''),
@@ -386,6 +458,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'SAVE_SETTINGS': {
         const cur = await getSettings();
         const next = { ...cur, ...(msg.settings || {}) };
+        const keys = getAllApiKeys(next);
+        next.geminiApiKeys = keys;
+        next.activeApiKeyIndex = keys.length > 0 ? Math.min(next.activeApiKeyIndex || 0, keys.length - 1) : 0;
+        next.geminiApiKey = keys[next.activeApiKeyIndex] || '';
         await chrome.storage.local.set({ [KEY_SETTINGS]: next });
         return { settings: next };
       }
@@ -441,18 +517,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return await handleScanContextBatch(msg);
 
       case 'FETCH_MODELS': {
-        const key = (msg.apiKey || '').trim();
-        if (!key) throw new Error('Chưa nhập API Key.');
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
-        );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const models = (data.models || [])
-          .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-          .map((m) => m.name.replace(/^models\//, ''))
-          .filter((id) => id.includes('gemini'));
-        return { models };
+        const settings = await getSettings();
+        const keys = msg.apiKey ? [msg.apiKey.trim()] : getAllApiKeys(settings);
+        if (keys.length === 0) throw new Error('Chưa có API Key.');
+        for (const key of keys) {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
+          );
+          if (res.ok) {
+            const data = await res.json();
+            const models = (data.models || [])
+              .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+              .map((m) => m.name.replace(/^models\//, ''))
+              .filter((id) => id.includes('gemini'));
+            return { models };
+          }
+        }
+        throw new Error('Không lấy được danh sách model từ các API Key hiện có.');
       }
 
       case 'GET_STORAGE_STATS': {
@@ -470,25 +551,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const all = await chrome.storage.local.get(null);
         const exported = {};
         for (const [k, v] of Object.entries(all)) {
-          if (k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX)) {
-            exported[k] = v;
-          }
+          if (k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX)) exported[k] = v;
         }
         return { data: exported };
       }
 
       case 'IMPORT_ALL_CACHE': {
-        if (msg.data && typeof msg.data === 'object') {
-          await chrome.storage.local.set(msg.data);
-        }
+        if (msg.data && typeof msg.data === 'object') await chrome.storage.local.set(msg.data);
         return { ok: true };
       }
 
       case 'CLEAR_ALL_CACHE': {
         const all = await chrome.storage.local.get(null);
-        const toRemove = Object.keys(all).filter(
-          (k) => k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX)
-        );
+        const toRemove = Object.keys(all).filter((k) => k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX));
         if (toRemove.length > 0) await chrome.storage.local.remove(toRemove);
         return { removed: toRemove.length };
       }
@@ -500,5 +575,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     .then((result) => sendResponse({ ok: true, ...result }))
     .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
 
-  return true; // giữ kênh async mở cho sendResponse
+  return true;
 });
