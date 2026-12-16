@@ -27,6 +27,48 @@ const SAFETY_BLOCK_NONE = [
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
 ];
 
+// Quản lý rule gắn Referer để vượt chặn hotlink 403 trên các trang truyện
+const refererRuleMap = new Map();
+let nextRuleId = 2001;
+
+async function ensureRefererRule(imageUrl, pageUrl) {
+  if (!chrome.declarativeNetRequest?.updateSessionRules || !pageUrl || !imageUrl) return;
+  try {
+    const imgHost = new URL(imageUrl).hostname;
+    const pageOrigin = new URL(pageUrl).origin + '/';
+    if (!imgHost) return;
+
+    const existing = refererRuleMap.get(imgHost);
+    if (existing && existing.origin === pageOrigin) return;
+
+    const ruleId = existing ? existing.id : nextRuleId++;
+    refererRuleMap.set(imgHost, { id: ruleId, origin: pageOrigin });
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId],
+      addRules: [
+        {
+          id: ruleId,
+          priority: 1,
+          action: {
+            type: 'modifyHeaders',
+            requestHeaders: [
+              { header: 'Referer', operation: 'set', value: pageOrigin },
+              { header: 'Origin', operation: 'remove' },
+            ],
+          },
+          condition: {
+            urlFilter: `||${imgHost}/`,
+            resourceTypes: ['xmlhttprequest', 'other', 'image'],
+          },
+        },
+      ],
+    });
+  } catch {
+    // Bỏ qua nếu URL đặc biệt
+  }
+}
+
 function getAllApiKeys(settings) {
   const list = Array.isArray(settings.geminiApiKeys) ? [...settings.geminiApiKeys] : [];
   if (settings.geminiApiKey?.trim() && !list.includes(settings.geminiApiKey.trim())) {
@@ -65,10 +107,32 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-async function fetchAndCompressImage(imageUrl, maxDim = 1280, quality = 0.8) {
-  const res = await fetch(imageUrl, { credentials: 'include' });
-  if (!res.ok) throw new Error(`Không tải được ảnh (${res.status}).`);
+/** Tải ảnh vượt CORS + vượt chặn hotlink Referer trên mọi trang web */
+async function fetchAndCompressImage(imageUrl, pageUrl, maxDim = 1280, quality = 0.8) {
+  await ensureRefererRule(imageUrl, pageUrl);
+
+  let res;
+  try {
+    res = await fetch(imageUrl, { credentials: 'include' });
+  } catch {
+    res = null;
+  }
+
+  // Nếu bị lỗi với credentials: include -> thử lại không kèm cookie
+  if (!res || !res.ok) {
+    try {
+      res = await fetch(imageUrl, { credentials: 'omit' });
+    } catch (err) {
+      throw new Error(`Không tải được ảnh từ web: ${err?.message || err}`);
+    }
+  }
+
+  if (!res.ok) {
+    throw new Error(`Web ảnh từ chối tải (HTTP ${res.status}).`);
+  }
+
   const blob = await res.blob();
+  if (!blob.size) throw new Error('Ảnh tải về bị rỗng.');
 
   try {
     const bitmap = await createImageBitmap(blob);
@@ -89,7 +153,8 @@ async function fetchAndCompressImage(imageUrl, maxDim = 1280, quality = 0.8) {
     return { mimeType: 'image/jpeg', base64: arrayBufferToBase64(buf) };
   } catch {
     const buf = await blob.arrayBuffer();
-    return { mimeType: blob.type || 'image/jpeg', base64: arrayBufferToBase64(buf) };
+    const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
+    return { mimeType: mime, base64: arrayBufferToBase64(buf) };
   }
 }
 
@@ -99,10 +164,15 @@ async function prepareImagePart(payload, maxDim = 1280, quality = 0.8) {
     if (match) return { mime_type: match[1], data: match[2] };
   }
   if (payload.imageUrl) {
-    const { mimeType, base64 } = await fetchAndCompressImage(payload.imageUrl, maxDim, quality);
+    const { mimeType, base64 } = await fetchAndCompressImage(
+      payload.imageUrl,
+      payload.pageUrl || '',
+      maxDim,
+      quality
+    );
     return { mime_type: mimeType, data: base64 };
   }
-  throw new Error('Không tìm thấy dữ liệu ảnh.');
+  throw new Error('Không tìm thấy nguồn ảnh để dịch.');
 }
 
 async function callSingleKey(apiKey, model, parts, options = {}) {
@@ -161,9 +231,9 @@ async function callSingleKey(apiKey, model, parts, options = {}) {
     if (res.status === 429) return { retryable: true, error: 'Hết hạn mức (429).' };
     if (res.status === 401 || res.status === 403) return { retryable: true, error: `Key bị từ chối (${res.status}).` };
     if (res.status === 404) {
-      return { retryable: false, error: `Model "${model}" không tồn tại. Bấm "Lấy model" trong Popup.` };
+      return { retryable: false, error: `Model "${model}" không tồn tại. Hãy mở Popup bấm "Lấy model".` };
     }
-    return { retryable, error: `Lỗi Gemini (${res.status}): ${errText.slice(0, 200)}` };
+    return { retryable, error: `Lỗi Gemini (${res.status}): ${errText.slice(0, 180)}` };
   }
 
   const data = await res.json();
@@ -183,11 +253,10 @@ async function callSingleKey(apiKey, model, parts, options = {}) {
   return { text };
 }
 
-/** Tự động xoay vòng toàn bộ API Key đã lưu khi Key đang dùng gặp lỗi */
 async function callGeminiWithFailover(settings, parts, options = {}) {
   const keys = getAllApiKeys(settings);
   if (keys.length === 0) {
-    throw new Error('Chưa có Gemini API Key! Bấm vào biểu tượng Extension để thêm Key.');
+    throw new Error('Chưa có Gemini API Key! Hãy bấm vào biểu tượng Extension để dán Key và bấm "+ Thêm".');
   }
 
   const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
@@ -202,7 +271,6 @@ async function callGeminiWithFailover(settings, parts, options = {}) {
     if (result.text !== undefined) {
       let switchedNotice = '';
       if (attempt > 0) {
-        // Tự động lưu Key mới đang chạy tốt thành Key ưu tiên cho các lần dịch sau
         const nextSettings = {
           ...settings,
           geminiApiKeys: keys,
@@ -216,14 +284,12 @@ async function callGeminiWithFailover(settings, parts, options = {}) {
     }
 
     errors.push(`Key #${idx + 1} (${maskKey(key)}): ${result.error}`);
-    if (!result.retryable) {
-      throw new Error(result.error);
-    }
+    if (!result.retryable) throw new Error(result.error);
   }
 
   throw new Error(
     keys.length > 1
-      ? `Tất cả ${keys.length} API Key đều lỗi: ${errors.join(' | ')}`
+      ? `Tất cả ${keys.length} Key đều lỗi: ${errors.join(' | ')}`
       : errors[0] || 'Lỗi Gemini API.'
   );
 }
@@ -377,7 +443,7 @@ QUY TẮC: TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown! Chỉ trả JSON h
   const parts = [{ text: prompt }];
   for (const item of msg.images || []) {
     try {
-      const inlineData = await prepareImagePart(item, 768, 0.65);
+      const inlineData = await prepareImagePart({ ...item, pageUrl: msg.pageUrl }, 768, 0.65);
       parts.push({ inline_data: inlineData });
     } catch {
       // skip
