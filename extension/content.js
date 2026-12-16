@@ -2,6 +2,8 @@
   if (window.__MANGAAI_EXT_INSTALLED__) return;
   window.__MANGAAI_EXT_INSTALLED__ = true;
 
+  const CARD_GAP = 14;
+
   let isActive = false;
   let hideOverlays = false;
   let settings = {};
@@ -10,19 +12,18 @@
   let storyContext = null;
   let contextSaved = false;
 
-  // Map<HTMLImageElement, { key, blocks, status, error }>
   const imgRecords = new Map();
   let orderedImages = [];
-  let selectedBlockKey = null; // `${imgKey}::${blockId}`
+  let selectedBlockKey = null;
   let hoveredBlockKey = null;
 
   let batchRunning = false;
   let batchStop = false;
   let contextModalOpen = false;
+  let batchModalOpen = false;
   let contextTab = 'overview';
   let contextScanning = false;
 
-  // Shadow DOM Root
   let hostEl = null;
   let shadow = null;
   let overlayLayer = null;
@@ -70,6 +71,22 @@
     return src;
   }
 
+  function getCurrentViewportImageIndex() {
+    if (orderedImages.length === 0) return 0;
+    const viewMid = window.innerHeight * 0.35;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    orderedImages.forEach((img, idx) => {
+      const r = img.getBoundingClientRect();
+      const dist = Math.abs(r.top - viewMid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    });
+    return bestIdx;
+  }
+
   function tryLocalCompress(img, maxDim = 1280, quality = 0.8) {
     try {
       const w0 = img.naturalWidth;
@@ -88,7 +105,7 @@
       ctx.drawImage(img, 0, 0, w, h);
       return canvas.toDataURL('image/jpeg', quality);
     } catch {
-      return null; // Ảnh khác tên miền bị CORS -> Background Service Worker sẽ tải vượt CORS!
+      return null;
     }
   }
 
@@ -146,8 +163,7 @@
     const bc = settings.highlightBorderColor || '#38bdf8';
     const bw = settings.highlightBorderWidth ?? 2.5;
     const fill = hexToRgba(settings.highlightFillColor || '#38bdf8', settings.highlightFillOpacity ?? 0.2);
-    const filter = `drop-shadow(0 0 8px ${hexToRgba(bc, 0.78)})`;
-    const style = `filter:${filter};`;
+    const style = `filter:drop-shadow(0 0 8px ${hexToRgba(bc, 0.78)});`;
     const k = shape || 'oval';
 
     if (k === 'oval') {
@@ -165,86 +181,112 @@
     return `<rect x="${x - 2}" y="${y - 2}" width="${w + 4}" height="${h + 4}" rx="4" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
   }
 
-  /* ================= Thuật toán sắp xếp thẻ dịch 2 bên lề web ================= */
-  function computeImageCallouts(blocks, absX, absY, imgW, imgH) {
+  /* ================= Phân bên trái/phải + Thuật toán tách 14px tuyệt đối theo chiều cao thật ================= */
+  function assignSides(blocks, absX, imgW, imgH) {
     const viewMode = settings.viewMode || 'vi';
-    const fontSize = settings.cardFontSize || 13;
     const cardW = viewMode === 'bilingual' ? 265 : 235;
     const gap = 14;
     const docW = Math.max(document.documentElement.clientWidth, absX + imgW);
 
-    const estHeight = (b) => {
-      const cpl = Math.max(15, Math.floor((cardW - 22) / (fontSize * 0.56)));
-      let h = 28;
-      if (viewMode === 'bilingual' && b.originalText) {
-        h += Math.ceil(b.originalText.length / Math.max(12, cpl * 0.85)) * (fontSize * 1.35) + 8;
-        if (b.reading) h += Math.ceil(b.reading.length / cpl) * (fontSize * 1.2) + 4;
-        if (b.notes) h += Math.ceil(b.notes.length / cpl) * (fontSize * 1.2) + 8;
-      }
-      h += Math.max(1, Math.ceil((b.translatedText || '').length / cpl)) * (fontSize * 1.42);
-      return Math.max(46, Math.round(h));
-    };
-
-    const left = [];
-    const right = [];
-
-    blocks.forEach((block, idx) => {
+    const items = blocks.map((block, idx) => {
       const [ymin, xmin, ymax, xmax] = block.box;
       const bx = (xmin / 1000) * imgW;
       const by = (ymin / 1000) * imgH;
       const bw = Math.max(16, ((xmax - xmin) / 1000) * imgW);
       const bh = Math.max(16, ((ymax - ymin) / 1000) * imgH);
-      const side = bx + bw / 2 < imgW * 0.5 ? 'left' : 'right';
-      const eh = estHeight(block);
-      const idealY = Math.max(0, Math.min(imgH - eh, by + bh / 2 - eh / 2));
-
-      const item = { block, idx, bx, by, bw, bh, side, eh, y: idealY };
-      if (side === 'left') left.push(item);
-      else right.push(item);
+      const centerXNorm = (xmin + xmax) / 2;
+      const side = centerXNorm < 500 ? 'left' : 'right';
+      return { block, idx, bx, by, bw, bh, centerXNorm, centerY: by + bh / 2, side, cardW };
     });
 
-    const solve = (arr) => {
-      arr.sort((a, b) => a.y - b.y);
-      for (let i = 1; i < arr.length; i++) {
-        const minTop = arr[i - 1].y + arr[i - 1].eh + 8;
-        if (arr[i].y < minTop) arr[i].y = minTop;
+    const left = items.filter((i) => i.side === 'left');
+    const right = items.filter((i) => i.side === 'right');
+
+    // Cân bằng các ô gần giữa trang nếu 1 bên quá nhiều thoại hơn bên kia
+    if (left.length - right.length >= 2) {
+      const nearMid = left.filter((i) => i.centerXNorm >= 380).sort((a, b) => b.centerXNorm - a.centerXNorm);
+      for (const c of nearMid) {
+        if (left.length - right.length <= 1) break;
+        left.splice(left.indexOf(c), 1);
+        c.side = 'right';
+        right.push(c);
       }
-      if (arr.length > 0) {
-        const last = arr[arr.length - 1];
-        const over = last.y + last.eh - imgH;
-        if (over > 0) {
-          last.y = Math.max(0, last.y - over);
-          for (let i = arr.length - 2; i >= 0; i--) {
-            const maxB = arr[i + 1].y - 8;
-            if (arr[i].y + arr[i].eh > maxB) arr[i].y = Math.max(0, maxB - arr[i].eh);
-          }
-        }
+    } else if (right.length - left.length >= 2) {
+      const nearMid = right.filter((i) => i.centerXNorm <= 620).sort((a, b) => a.centerXNorm - b.centerXNorm);
+      for (const c of nearMid) {
+        if (right.length - left.length <= 1) break;
+        right.splice(right.indexOf(c), 1);
+        c.side = 'left';
+        left.push(c);
       }
-    };
-    solve(left);
-    solve(right);
+    }
+
+    const rawLeftX = absX - cardW - gap;
+    const rawRightX = absX + imgW + gap;
 
     return [...left, ...right].map((it) => {
-      const rawLeftX = absX - cardW - gap;
-      const rawRightX = absX + imgW + gap;
       const baseX =
         it.side === 'left'
           ? Math.max(8, rawLeftX)
           : Math.min(Math.max(8, docW - cardW - 8), rawRightX);
-
       const dx = it.block.customOffset?.dx || 0;
-      const dy = it.block.customOffset?.dy || 0;
-
-      return {
-        ...it,
-        cardX: Math.round(baseX + dx),
-        cardY: Math.round(absY + it.y + dy),
-        cardW,
-      };
+      return { ...it, cardX: Math.round(baseX + dx) };
     });
   }
 
-  /* ================= Tạo Shadow DOM cô lập CSS ================= */
+  /**
+   * Chạy sau khi thẻ đã gắn vào DOM -> đọc offsetHeight thật và tách mọi thẻ cách nhau ít nhất 14px!
+   */
+  function layoutMeasuredCardsOnSide(entries, absY, imgH) {
+    if (entries.length === 0) return;
+
+    entries.forEach((e) => {
+      e.h = Math.max(44, Math.ceil(e.el.offsetHeight));
+      e.idealY = Math.max(0, e.item.centerY - e.h / 2);
+      e.y = e.idealY;
+    });
+
+    entries.sort((a, b) => a.idealY - b.idealY);
+
+    const needed = entries.reduce((sum, e) => sum + e.h, 0) + (entries.length - 1) * CARD_GAP;
+
+    if (needed >= imgH) {
+      let cursor = 0;
+      entries.forEach((e) => {
+        e.y = cursor;
+        cursor += e.h + CARD_GAP;
+      });
+    } else {
+      entries[0].y = Math.max(0, entries[0].idealY);
+      for (let i = 1; i < entries.length; i++) {
+        const minTop = entries[i - 1].y + entries[i - 1].h + CARD_GAP;
+        entries[i].y = Math.max(entries[i].idealY, minTop);
+      }
+
+      const last = entries[entries.length - 1];
+      const overflow = last.y + last.h - imgH;
+      if (overflow > 0) {
+        last.y = Math.max(0, last.y - overflow);
+        for (let i = entries.length - 2; i >= 0; i--) {
+          const maxTop = entries[i + 1].y - CARD_GAP - entries[i].h;
+          if (entries[i].y > maxTop) entries[i].y = Math.max(0, maxTop);
+        }
+      }
+
+      // Lượt khóa bảo vệ cuối từ trên xuống: TUYỆT ĐỐI không bao giờ đè nhau
+      for (let i = 1; i < entries.length; i++) {
+        const minTop = entries[i - 1].y + entries[i - 1].h + CARD_GAP;
+        if (entries[i].y < minTop) entries[i].y = minTop;
+      }
+    }
+
+    entries.forEach((e) => {
+      const dy = e.item.block.customOffset?.dy || 0;
+      e.el.style.top = `${Math.round(absY + e.y + dy)}px`;
+    });
+  }
+
+  /* ================= Shadow DOM ================= */
   function ensureShadowHost() {
     if (hostEl) return;
     hostEl = document.createElement('div');
@@ -297,7 +339,6 @@
       .ma-hit { position: absolute; pointer-events: auto; cursor: pointer; z-index: 15; border-radius: 999px; }
       .ma-svg { position: absolute; pointer-events: none; overflow: visible; z-index: 12; }
 
-      /* Thanh công cụ nổi gọn gàng góc dưới phải */
       .ma-hud {
         position: fixed; right: 16px; bottom: 16px; z-index: 2147483645;
         pointer-events: auto; background: rgba(15, 23, 42, 0.94);
@@ -316,7 +357,6 @@
       .ma-btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
       .ma-btn.primary:hover { background: #0369a1; }
       .ma-btn.danger { background: #be123c; border-color: #fb7185; color: #fff; }
-      .ma-btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
       .ma-btn.saved { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.5); color: #6ee7b7; }
       .ma-btn.temp { background: rgba(245,158,11,0.2); border-color: rgba(251,191,36,0.5); color: #fcd34d; }
       .ma-sel {
@@ -329,9 +369,8 @@
         padding: 3px 7px; font-size: 11px; font-weight: 600; cursor: pointer;
       }
       .ma-pill.on { background: #0284c7; color: #fff; }
-      .ma-status { font-size: 11px; color: #7dd3fc; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ma-status { font-size: 11px; color: #7dd3fc; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-      /* Modal Quét Ngữ Cảnh */
       .ma-modal-bg {
         position: fixed; inset: 0; z-index: 2147483647; pointer-events: auto;
         background: rgba(0,0,0,0.75); backdrop-filter: blur(4px);
@@ -342,6 +381,7 @@
         border: 1px solid #3f3f46; border-radius: 16px; color: #f4f4f5;
         display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,0.7);
       }
+      .ma-modal.sm { max-width: 460px; }
       .ma-mhead {
         padding: 12px 16px; border-bottom: 1px solid #27272a;
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -364,6 +404,7 @@
       .ma-box { background: #0f0f13; border: 1px solid #27272a; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
       .ma-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
       .ma-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .ma-quick-row { display: flex; flex-wrap: wrap; gap: 6px; }
     `;
     shadow.appendChild(style);
 
@@ -380,7 +421,7 @@
     document.documentElement.appendChild(hostEl);
   }
 
-  /* ================= Tìm ảnh manga trên mọi trang web ================= */
+  /* ================= Tìm ảnh manga & Khôi phục cache ================= */
   function findMangaImages() {
     const imgs = Array.from(document.querySelectorAll('img'));
     const found = [];
@@ -390,9 +431,7 @@
       const nw = img.naturalWidth || 0;
       const nh = img.naturalHeight || 0;
       const bigEnough = (nw >= 320 && nh >= 350) || (rect.width >= 300 && rect.height >= 350);
-      if (bigEnough && rect.width > 120 && rect.height > 150) {
-        found.push(img);
-      }
+      if (bigEnough && rect.width > 120 && rect.height > 150) found.push(img);
     });
     return found;
   }
@@ -432,7 +471,6 @@
       }
     });
 
-    // Dọn các ảnh đã biến khỏi DOM
     const activeSet = new Set(found);
     for (const img of Array.from(imgRecords.keys())) {
       if (!activeSet.has(img)) imgRecords.delete(img);
@@ -466,7 +504,13 @@
     renderAll();
   }
 
-  /* ================= Dịch 1 ảnh hoặc cả trang ================= */
+  /* ================= Dịch ảnh & Dịch hàng loạt ================= */
+  let hudStatusText = '';
+  function setHudStatus(txt) {
+    hudStatusText = txt;
+    renderHud();
+  }
+
   async function translateSingleImage(img, statusCallback) {
     const rec = imgRecords.get(img);
     if (!rec || rec.status === 'processing') return;
@@ -494,7 +538,11 @@
       rec.blocks = res.blocks || [];
       rec.status = 'done';
       rec.error = '';
-      statusCallback?.(`Đã dịch ảnh #${idx + 1}: ${rec.blocks.length} ô thoại`);
+      if (res.switchedNotice) {
+        setHudStatus(res.switchedNotice);
+      } else {
+        statusCallback?.(`Đã dịch ảnh #${idx + 1}: ${rec.blocks.length} ô thoại`);
+      }
     } else {
       rec.status = 'error';
       rec.error = res?.error || 'Lỗi dịch ảnh.';
@@ -503,22 +551,21 @@
     renderAll();
   }
 
-  let hudStatusText = '';
-  function setHudStatus(txt) {
-    hudStatusText = txt;
-    renderHud();
-  }
-
-  async function translateAllOnPage() {
+  async function runBatchTranslateRange(startIdx, endIdx, skipCached, concurrency) {
     if (batchRunning) return;
     await scanImagesAndRestoreCache();
-    const queue = orderedImages.filter((img) => {
+
+    const queue = [];
+    for (let i = startIdx; i <= endIdx; i++) {
+      const img = orderedImages[i];
+      if (!img) continue;
       const rec = imgRecords.get(img);
-      return rec && !(rec.status === 'done' && rec.blocks.length > 0);
-    });
+      if (skipCached && rec && rec.status === 'done' && rec.blocks.length > 0) continue;
+      queue.push(img);
+    }
 
     if (queue.length === 0) {
-      setHudStatus('Tất cả ảnh trên trang đều đã có bản dịch lưu sẵn!');
+      setHudStatus('Tất cả ảnh trong vùng chọn đều đã có bản dịch lưu sẵn!');
       return;
     }
 
@@ -526,13 +573,13 @@
     batchStop = false;
     renderHud();
 
-    const CONCURRENCY = 2;
-    for (let i = 0; i < queue.length; i += CONCURRENCY) {
+    const step = Math.max(1, Math.min(3, concurrency || 2));
+    for (let i = 0; i < queue.length; i += step) {
       if (batchStop) {
-        setHudStatus('Đã dừng dịch.');
+        setHudStatus('Đã dừng dịch hàng loạt.');
         break;
       }
-      const chunk = queue.slice(i, i + CONCURRENCY);
+      const chunk = queue.slice(i, i + step);
       setHudStatus(`Đang dịch ${Math.min(queue.length, i + chunk.length)}/${queue.length} ảnh...`);
       await Promise.allSettled(chunk.map((img) => translateSingleImage(img)));
     }
@@ -542,7 +589,7 @@
     renderHud();
   }
 
-  /* ================= Render Overlay Cards & Shape Highlight ================= */
+  /* ================= Render Overlay Cards (Đo offsetHeight thật chống chồng 100%) ================= */
   let dragState = null;
 
   window.addEventListener('pointermove', (e) => {
@@ -612,11 +659,11 @@
 
       if (hideOverlays || rec.blocks.length === 0) return;
 
-      const callouts = computeImageCallouts(rec.blocks, absX, absY, rect.width, rect.height);
+      const items = assignSides(rec.blocks, absX, rect.width, rect.height);
 
-      // SVG CHỈ hiển thị khung sáng đúng hình dạng bóng thoại khi bấm chọn thẻ (hoặc hover ở chế độ Luyện đọc)
+      // SVG khung sáng theo đúng hình dạng bóng thoại (CHỈ hiện khi click thẻ hoặc hover chế độ Luyện đọc)
       const svgPieces = [];
-      callouts.forEach((c) => {
+      items.forEach((c) => {
         const bKey = `${rec.key}::${c.block.id}`;
         const isSel = selectedBlockKey === bKey;
         const isHov = viewMode === 'hover' && hoveredBlockKey === bKey;
@@ -637,7 +684,7 @@
       }
 
       // Vùng bấm/hover ẩn trên từng bóng thoại gốc
-      callouts.forEach((c) => {
+      items.forEach((c) => {
         const bKey = `${rec.key}::${c.block.id}`;
         const hit = document.createElement('div');
         hit.className = 'ma-hit';
@@ -665,8 +712,11 @@
         overlayLayer.appendChild(hit);
       });
 
-      // Các thẻ dịch nổi ở 2 bên lề web (không dây nối)
-      callouts.forEach((c) => {
+      // Dựng thẻ dịch vào DOM trước -> sau đó đo offsetHeight thật để tách khoảng cách cứng 14px!
+      const leftMeasured = [];
+      const rightMeasured = [];
+
+      items.forEach((c) => {
         const bKey = `${rec.key}::${c.block.id}`;
         const isSel = selectedBlockKey === bKey;
         const visible = viewMode !== 'hover' || isSel || hoveredBlockKey === bKey;
@@ -676,7 +726,7 @@
         const card = document.createElement('div');
         card.className = 'ma-card';
         card.style.left = `${c.cardX}px`;
-        card.style.top = `${c.cardY}px`;
+        card.style.top = `${Math.round(absY + c.by)}px`;
         card.style.width = `${c.cardW}px`;
         card.style.zIndex = isSel ? '45' : String(25 + c.idx);
         card.style.fontSize = `${settings.cardFontSize || 13}px`;
@@ -720,7 +770,7 @@
               }
               ${
                 c.block.customOffset
-                  ? `<button class="ma-tbtn" data-act="reset" title="Về vị trí gốc">↺</button>`
+                  ? `<button class="ma-tbtn" data-act="reset" title="Về vị trí tự động">↺</button>`
                   : ''
               }
             </div>
@@ -776,7 +826,14 @@
         });
 
         overlayLayer.appendChild(card);
+
+        if (c.side === 'left') leftMeasured.push({ item: c, el: card });
+        else rightMeasured.push({ item: c, el: card });
       });
+
+      // Tách mọi thẻ bên trái & bên phải cách nhau CHÍNH XÁC >= 14px theo offsetHeight thật!
+      layoutMeasuredCardsOnSide(leftMeasured, absY, rect.height);
+      layoutMeasuredCardsOnSide(rightMeasured, absY, rect.height);
     });
   }
 
@@ -806,7 +863,7 @@
         ${
           batchRunning
             ? `<button class="ma-btn danger" id="hudStop">⏹ Dừng</button>`
-            : `<button class="ma-btn primary" id="hudTransAll">✨ Dịch cả trang (${orderedImages.length})</button>`
+            : `<button class="ma-btn primary" id="hudBatch">✨ Dịch hàng loạt (${orderedImages.length})</button>`
         }
         <select class="ma-sel" id="hudGenre" title="Thể loại truyện">${genreOpts}</select>
         <button class="ma-btn ${ctxCls}" id="hudCtx">${ctxLabel}</button>
@@ -826,8 +883,15 @@
     const stopBtn = hudEl.querySelector('#hudStop');
     if (stopBtn) stopBtn.onclick = () => { batchStop = true; };
 
-    const transBtn = hudEl.querySelector('#hudTransAll');
-    if (transBtn) transBtn.onclick = () => void translateAllOnPage();
+    const batchBtn = hudEl.querySelector('#hudBatch');
+    if (batchBtn) {
+      batchBtn.onclick = async () => {
+        await scanImagesAndRestoreCache();
+        contextModalOpen = false;
+        batchModalOpen = true;
+        renderBatchModal();
+      };
+    }
 
     hudEl.querySelector('#hudGenre').onchange = async (e) => {
       settings.genre = e.target.value;
@@ -835,6 +899,7 @@
     };
 
     hudEl.querySelector('#hudCtx').onclick = () => {
+      batchModalOpen = false;
       contextModalOpen = true;
       renderContextModal();
     };
@@ -855,7 +920,157 @@
     hudEl.querySelector('#hudClose').onclick = () => deactivate();
   }
 
-  /* ================= Cửa sổ Quét Ngữ Cảnh (Tổng quan / Chi tiết + Lưu tạm / Lưu vĩnh viễn) ================= */
+  /* ================= Hộp thoại Dịch Hàng Loạt (+10, +20, +30, +50, Từ trang->trang, Hết trang web) ================= */
+  let batchFrom = 1;
+  let batchTo = 20;
+  let batchSkipCached = true;
+  let batchConcurrency = 2;
+
+  function renderBatchModal(initDefaults = true) {
+    if (!modalEl) return;
+    if (!batchModalOpen) {
+      modalEl.innerHTML = '';
+      return;
+    }
+
+    const total = orderedImages.length;
+    const curIdx = getCurrentViewportImageIndex();
+    if (initDefaults) {
+      batchFrom = Math.min(Math.max(1, total), curIdx + 1);
+      batchTo = Math.min(Math.max(1, total), batchFrom + 19);
+    }
+
+    const s = Math.max(1, Math.min(Math.max(1, total), batchFrom));
+    const e = Math.max(s, Math.min(Math.max(1, total), batchTo));
+    let cachedCount = 0;
+    for (let i = s - 1; i <= e - 1; i++) {
+      const rec = imgRecords.get(orderedImages[i]);
+      if (rec && rec.status === 'done' && rec.blocks.length > 0) cachedCount++;
+    }
+    const rangeCount = total === 0 ? 0 : e - s + 1;
+    const toRunCount = batchSkipCached ? rangeCount - cachedCount : rangeCount;
+
+    modalEl.innerHTML = `
+      <div class="ma-modal-bg" id="batchBg">
+        <div class="ma-modal sm">
+          <div class="ma-mhead">
+            <b style="font-size:14px;color:#34d399;">⚡ Dịch Hàng Loạt</b>
+            <button class="ma-btn" id="batchClose">✕</button>
+          </div>
+
+          <div class="ma-mbody">
+            <div>
+              <div style="font-size:11px;color:#a1a1aa;margin-bottom:6px;">
+                Chọn nhanh (từ ảnh đang xem #${curIdx + 1}):
+              </div>
+              <div class="ma-quick-row">
+                ${[10, 20, 30, 50]
+                  .map((n) => `<button class="ma-btn bq-btn" data-n="${n}">+${n} trang</button>`)
+                  .join('')}
+                <button class="ma-btn saved" id="bqAll">Hết cả trang (${total} ảnh)</button>
+              </div>
+            </div>
+
+            <div class="ma-box">
+              <div style="font-size:11px;color:#a1a1aa;">Hoặc nhập chính xác phạm vi:</div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <label style="flex:1;font-size:11px;color:#a1a1aa;">
+                  Từ trang
+                  <input type="number" id="bFrom" class="ma-input" min="1" max="${Math.max(1, total)}" value="${s}" style="margin-top:3px;text-align:center;font-weight:700;" />
+                </label>
+                <span style="margin-top:16px;font-weight:700;color:#71717a;">→</span>
+                <label style="flex:1;font-size:11px;color:#a1a1aa;">
+                  Đến trang
+                  <input type="number" id="bTo" class="ma-input" min="1" max="${Math.max(1, total)}" value="${e}" style="margin-top:3px;text-align:center;font-weight:700;" />
+                </label>
+              </div>
+              <div style="display:flex;justify-content:space-between;font-size:11px;padding-top:6px;border-top:1px solid #27272a;">
+                <span style="color:#a1a1aa;">Phạm vi: <b style="color:#fff;">${rangeCount}</b> ảnh</span>
+                <span style="color:#34d399;">Sẽ dịch mới: <b>${toRunCount}</b> ảnh</span>
+              </div>
+            </div>
+
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;">
+              <input type="checkbox" id="bSkip" ${batchSkipCached ? 'checked' : ''} style="accent-color:#10b981;" />
+              Bỏ qua ảnh đã có bản dịch lưu sẵn (${cachedCount} ảnh)
+            </label>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <span style="font-size:11.5px;color:#a1a1aa;">Tốc độ song song:</span>
+              <div class="ma-pill-group">
+                ${[1, 2, 3]
+                  .map(
+                    (c) =>
+                      `<button class="ma-pill bc-btn ${batchConcurrency === c ? 'on' : ''}" data-c="${c}">${c} ảnh/lượt</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="ma-mfoot">
+            <button class="ma-btn" id="batchCancel">Hủy</button>
+            <button class="ma-btn primary" id="batchGo" ${toRunCount <= 0 ? 'disabled' : ''}>
+              ▶ Bắt đầu dịch (${toRunCount} ảnh)
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const close = () => {
+      batchModalOpen = false;
+      renderBatchModal(false);
+    };
+
+    modalEl.querySelector('#batchBg').onclick = (ev) => {
+      if (ev.target.id === 'batchBg') close();
+    };
+    modalEl.querySelector('#batchClose').onclick = close;
+    modalEl.querySelector('#batchCancel').onclick = close;
+
+    modalEl.querySelectorAll('.bq-btn').forEach((btn) => {
+      btn.onclick = () => {
+        const n = Number(btn.getAttribute('data-n'));
+        batchFrom = Math.min(Math.max(1, total), curIdx + 1);
+        batchTo = Math.min(Math.max(1, total), batchFrom + n - 1);
+        renderBatchModal(false);
+      };
+    });
+
+    modalEl.querySelector('#bqAll').onclick = () => {
+      batchFrom = 1;
+      batchTo = Math.max(1, total);
+      renderBatchModal(false);
+    };
+
+    modalEl.querySelector('#bFrom').onchange = (ev) => {
+      batchFrom = Number(ev.target.value) || 1;
+      renderBatchModal(false);
+    };
+    modalEl.querySelector('#bTo').onchange = (ev) => {
+      batchTo = Number(ev.target.value) || total;
+      renderBatchModal(false);
+    };
+    modalEl.querySelector('#bSkip').onchange = (ev) => {
+      batchSkipCached = ev.target.checked;
+      renderBatchModal(false);
+    };
+    modalEl.querySelectorAll('.bc-btn').forEach((btn) => {
+      btn.onclick = () => {
+        batchConcurrency = Number(btn.getAttribute('data-c')) || 2;
+        renderBatchModal(false);
+      };
+    });
+
+    modalEl.querySelector('#batchGo').onclick = () => {
+      if (toRunCount <= 0) return;
+      close();
+      void runBatchTranslateRange(s - 1, e - 1, batchSkipCached, batchConcurrency);
+    };
+  }
+
+  /* ================= Cửa sổ Quét Ngữ Cảnh ================= */
   async function runContextScan(fromIdx, toIdx) {
     if (contextScanning) return;
     const slice = orderedImages.slice(fromIdx, toIdx + 1);
@@ -882,11 +1097,12 @@
           existingContext: running,
         });
         if (!res?.ok) throw new Error(res?.error || 'Lỗi quét ngữ cảnh');
+        if (res.switchedNotice) setHudStatus(res.switchedNotice);
         running = res.context;
       }
 
       storyContext = running;
-      contextSaved = false; // Mặc định lưu tạm, thoát tab sẽ tự xóa trừ khi bấm Lưu
+      contextSaved = false;
       contextTab = 'overview';
       contextScanning = false;
       renderHud();
@@ -1130,7 +1346,6 @@
     renderHud();
   }
 
-  /* ================= Bật / Tắt & Theo dõi cuộn trang ================= */
   let rafId = null;
   function scheduleReposition() {
     if (!isActive || rafId) return;
@@ -1170,16 +1385,16 @@
     isActive = false;
     batchStop = true;
     contextModalOpen = false;
+    batchModalOpen = false;
     selectedBlockKey = null;
     if (domObs) domObs.disconnect();
     if (autoScrollObs) autoScrollObs.disconnect();
     window.removeEventListener('resize', scheduleReposition);
     window.removeEventListener('scroll', scheduleReposition);
     renderAll();
-    renderContextModal();
+    if (modalEl) modalEl.innerHTML = '';
   }
 
-  // Click ra ngoài trên trang web -> tắt khung sáng bóng thoại để trang truyện trở lại sạch tinh!
   document.addEventListener('click', (e) => {
     if (!isActive || !selectedBlockKey) return;
     const path = e.composedPath ? e.composedPath() : [];
@@ -1188,7 +1403,6 @@
     renderOverlays();
   });
 
-  // Phím tắt Alt + M để bật/tắt nhanh trên mọi trang web | Esc để bỏ chọn khung sáng
   document.addEventListener('keydown', (e) => {
     if (e.altKey && (e.key === 'm' || e.key === 'M')) {
       e.preventDefault();
@@ -1200,7 +1414,6 @@
     }
   });
 
-  // Nhận lệnh từ Popup
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === 'TOGGLE_HUD') {
       if (isActive) deactivate();
@@ -1214,7 +1427,6 @@
     }
   });
 
-  // Tự động kích hoạt nếu tên miền hiện tại đã được đánh dấu "Tự động bật"
   void (async () => {
     const res = await sendBg({ type: 'GET_INIT_DATA' });
     if (res?.ok && Array.isArray(res.autoDomains) && res.autoDomains.includes(location.hostname)) {
