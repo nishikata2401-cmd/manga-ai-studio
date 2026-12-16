@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -50,7 +50,6 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-/** Tạo đường bo gợn mây ôm theo bóng thoại suy nghĩ */
 function buildCloudPath(x: number, y: number, w: number, h: number): string {
   const cx = x + w / 2;
   const cy = y + h / 2;
@@ -78,7 +77,6 @@ function buildCloudPath(x: number, y: number, w: number, h: number): string {
   return `${d} Z`;
 }
 
-/** Tạo đường bo gai nhọn ôm theo bóng thoại hét lớn */
 function buildSpikyPath(x: number, y: number, w: number, h: number): string {
   const cx = x + w / 2;
   const cy = y + h / 2;
@@ -97,7 +95,6 @@ function buildSpikyPath(x: number, y: number, w: number, h: number): string {
   return `${parts.join(' ')} Z`;
 }
 
-/** Vẽ khung sáng theo đúng hình dạng bóng thoại gốc (hoặc khung bo quanh chữ nền) */
 function renderBubbleShapeHighlight(
   shape: BubbleShape | undefined,
   rect: { x: number; y: number; w: number; h: number },
@@ -134,7 +131,6 @@ function renderBubbleShapeHighlight(
     return <path d={buildSpikyPath(x, y, w, h)} strokeLinejoin="round" {...commonProps} />;
   }
   if (kind === 'bg') {
-    // Thoại ở nền tranh: bo khung gọn quanh phần chữ
     return (
       <rect
         x={x - 3}
@@ -147,7 +143,6 @@ function renderBubbleShapeHighlight(
       />
     );
   }
-  // rect: khung dẫn chuyện hình chữ nhật
   return <rect x={x - 2} y={y - 2} width={w + 4} height={h + 4} rx={4} {...commonProps} />;
 }
 
@@ -335,7 +330,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
 
   return (
     <div ref={slotRef} data-page-index={page.index} className="flex flex-col items-center mb-8">
-      {/* Thanh tiêu đề nhỏ trên đầu mỗi trang */}
       <div
         className="mb-2 flex items-center justify-between gap-2 text-xs px-1"
         style={{ width: `${displayWidth}px` }}
@@ -387,7 +381,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
         </div>
       </div>
 
-      {/* Thông báo lỗi nếu trang bị chấm than */}
       {page.status === 'error' && page.errorMessage && (
         <div
           style={{ width: `${displayWidth}px` }}
@@ -410,7 +403,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
         </div>
       )}
 
-      {/* Trang truyện gốc (sạch tinh, không dây nối, chỉ làm sáng đúng hình dạng bóng thoại khi bấm chọn) */}
       <div
         onClick={() => onSelectBlock(page.id, null)}
         className="relative shadow-2xl ring-1 ring-black/30 bg-zinc-900 select-none"
@@ -435,7 +427,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
           </div>
         )}
 
-        {/* Lớp SVG CHỈ vẽ khung sáng đúng hình dạng bóng thoại khi người dùng bấm vào thẻ dịch (hoặc hover ở chế độ Luyện đọc) */}
         {inRenderZone && callouts.length > 0 && (
           <svg
             className="absolute inset-0 pointer-events-none"
@@ -463,7 +454,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
           </svg>
         )}
 
-        {/* Vùng tương tác ẩn trên từng ô thoại gốc (chỉ dùng cho chế độ Luyện đọc hover hoặc click chọn trực tiếp) */}
         {inRenderZone &&
           callouts.map((c) => (
             <div
@@ -492,7 +482,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
             />
           ))}
 
-        {/* Thẻ dịch nổi 2 bên lề (KHÔNG dây nối — bấm vào sẽ làm sáng bóng thoại gốc tương ứng!) */}
         {inRenderZone &&
           callouts.map((c, idx) => {
             const isSelected = selectedBlockId === c.block.id;
@@ -518,7 +507,9 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
                   zIndex: isSelected ? 40 : 25 + idx,
                   backgroundColor: `rgba(15, 23, 42, ${settings.cardOpacity})`,
                   fontSize: `${settings.cardFontSize}px`,
-                  borderColor: isSelected ? settings.highlightBorderColor : 'rgba(148, 163, 184, 0.35)',
+                  borderColor: isSelected
+                    ? settings.highlightBorderColor
+                    : 'rgba(148, 163, 184, 0.35)',
                   boxShadow: isSelected
                     ? `0 0 18px ${hexToRgba(settings.highlightBorderColor, 0.4)}`
                     : '0 8px 24px rgba(0, 0, 0, 0.4)',
@@ -659,19 +650,48 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [scrollRootEl, setScrollRootEl] = useState<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    setScrollRootEl(scrollContainerRef.current);
-  }, []);
+  // Giữ chỉ số trang mục tiêu & khóa IntersectionObserver tạm thời khi nhảy trang chủ động
+  const latestActiveIndexRef = useRef(activeIndex);
+  latestActiveIndexRef.current = activeIndex;
+  const ignoreObserverUntilRef = useRef(0);
 
   useEffect(() => {
-    if (readingLayout !== 'scroll' || !scrollContainerRef.current || scrollRequestToken === 0) return;
-    const target = scrollContainerRef.current.querySelector(
-      `[data-page-index="${activeIndex}"]`
-    ) as HTMLElement | null;
-    if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  }, [scrollRequestToken, activeIndex, readingLayout]);
+    setScrollRootEl(scrollContainerRef.current);
+  }, [pages.length]);
+
+  const handleViewportVisible = useCallback(
+    (idx: number) => {
+      if (performance.now() < ignoreObserverUntilRef.current) return;
+      onActiveIndexChange(idx);
+    },
+    [onActiveIndexChange]
+  );
+
+  // CHỈ chạy khi người dùng chủ động chọn trang / nhập số trang (scrollRequestToken đổi)
+  useEffect(() => {
+    if (readingLayout !== 'scroll' || scrollRequestToken === 0) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const targetIndex = latestActiveIndexRef.current;
+    ignoreObserverUntilRef.current = performance.now() + 500;
+
+    const performJump = () => {
+      const target = container.querySelector(
+        `[data-page-index="${targetIndex}"]`
+      ) as HTMLElement | null;
+      if (!target) return;
+
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const nextTop = container.scrollTop + (targetRect.top - containerRect.top) - 16;
+      container.scrollTo({ top: Math.max(0, nextTop), behavior: 'auto' });
+    };
+
+    performJump();
+    const raf = requestAnimationFrame(performJump);
+    return () => cancelAnimationFrame(raf);
+  }, [scrollRequestToken, readingLayout]);
 
   const bgColor = resolveReaderBgColor(settings.readerThemeId, settings.customBgColor);
   const isLightTheme = Boolean(
@@ -739,7 +759,7 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
             selectedBlockId={selectedBlockId}
             isBusy={isBusy}
             scrollRoot={scrollRootEl}
-            onBecomeVisibleInViewport={readingLayout === 'scroll' ? onActiveIndexChange : undefined}
+            onBecomeVisibleInViewport={readingLayout === 'scroll' ? handleViewportVisible : undefined}
             onSelectBlock={onSelectBlock}
             onUpdateBlock={onUpdateBlock}
             onTranslatePage={onTranslatePage}
