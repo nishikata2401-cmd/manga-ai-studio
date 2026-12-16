@@ -8,27 +8,26 @@
   let isActive = false;
   let hideOverlays = false;
   let menuOpen = false;
-  // Chế độ OCR thủ công dùng liên tục: 'none' | 'rect' (kéo hình chữ nhật) | 'lasso' (vẽ vùng tự do)
-  let selectTool = 'none';
+  let selectTool = 'none'; // 'none' | 'rect' | 'lasso'
 
   let settings = {};
   let genres = [];
   let presets = [];
+  let vocabCount = 0;
+  let vocabListCache = [];
   let storyContext = null;
   let contextSaved = false;
 
   const imgRecords = new Map();
   let orderedImages = [];
-  // Danh sách các đoạn thoại OCR thủ công (ghim theo tọa độ tài liệu, cuộn mượt theo trang web)
-  let manualSnips = []; // { id, mode, absRect, absPoints, status, originalText, reading, translatedText, notes, error, expanded, customOffset }
+  let manualSnips = [];
 
   let selectedBlockKey = null;
   let hoveredBlockKey = null;
 
   let batchRunning = false;
   let batchStop = false;
-  let contextModalOpen = false;
-  let batchModalOpen = false;
+  let activeModal = 'none'; // 'none' | 'context' | 'batch' | 'vocab'
   let contextTab = 'overview';
   let contextScanning = false;
 
@@ -36,10 +35,14 @@
   let toastState = { text: '', isError: false };
   let toastTimer = null;
 
+  // Nút nổi xuất hiện ngay khi bạn tô đen 1 từ/cụm từ trên thẻ dịch
+  let selectionPopup = null; // { word, x, y, contextOriginal, contextTranslated, reading, notes }
+
   let hostEl = null;
   let shadow = null;
   let drawCanvasEl = null;
   let overlayLayer = null;
+  let selPopEl = null;
   let dockWrapEl = null;
   let modalEl = null;
 
@@ -118,8 +121,7 @@
     let bestIdx = 0;
     let bestDist = Infinity;
     orderedImages.forEach((img, idx) => {
-      const r = img.getBoundingClientRect();
-      const dist = Math.abs(r.top - viewMid);
+      const dist = Math.abs(img.getBoundingClientRect().top - viewMid);
       if (dist < bestDist) {
         bestDist = dist;
         bestIdx = idx;
@@ -130,8 +132,7 @@
 
   function tryLocalCompress(img, maxDim = 1280, quality = 0.8) {
     try {
-      const w0 = img.naturalWidth;
-      const h0 = img.naturalHeight;
+      const w0 = img.naturalWidth, h0 = img.naturalHeight;
       if (!w0 || !h0) return null;
       const longest = Math.max(w0, h0);
       const scale = longest > maxDim ? maxDim / longest : 1;
@@ -172,6 +173,162 @@
     );
   }
 
+  /* ================= Lưu từ vựng / câu hay ================= */
+  async function saveVocabEntry(entry, useAiExplain = false) {
+    let reading = entry.reading || '';
+    let meaning = entry.meaning || '';
+    let note = entry.note || '';
+
+    if (useAiExplain) {
+      showToast(`✨ AI đang giải nghĩa "${entry.word}"...`, false, 0);
+      const exp = await sendBg({
+        type: 'EXPLAIN_WORD_IN_CONTEXT',
+        word: entry.word,
+        contextOriginal: entry.contextOriginal,
+        contextTranslated: entry.contextTranslated,
+      });
+      if (exp?.ok && exp.explanation) {
+        reading = exp.explanation.reading || reading;
+        meaning = exp.explanation.meaning || meaning;
+        note = exp.explanation.note || note;
+      } else if (exp?.error) {
+        showToast(`Không giải nghĩa được bằng AI (${exp.error}), đã lưu nguyên từ.`, true, 4000);
+      }
+    }
+
+    const res = await sendBg({
+      type: 'SAVE_VOCAB_ITEM',
+      item: {
+        word: entry.word,
+        reading,
+        meaning,
+        note,
+        contextOriginal: entry.contextOriginal || '',
+        contextTranslated: entry.contextTranslated || '',
+        sourceTitle: document.title || location.hostname,
+        sourceUrl: location.href,
+      },
+    });
+
+    if (res?.ok) {
+      vocabListCache = res.vocab || [];
+      vocabCount = vocabListCache.length;
+      showToast(`⭐ Đã lưu "${entry.word}" vào Sổ từ (${vocabCount} mục)!`, false, 3200);
+      renderDock();
+    } else {
+      showToast(`Lỗi lưu từ: ${res?.error || ''}`, true, 4000);
+    }
+  }
+
+  function getShadowSelection() {
+    if (shadow && typeof shadow.getSelection === 'function') {
+      const s = shadow.getSelection();
+      if (s && s.toString().trim()) return s;
+    }
+    const ws = window.getSelection();
+    if (ws && ws.toString().trim()) return ws;
+    return null;
+  }
+
+  function renderSelectionPopup() {
+    if (!selPopEl) return;
+    if (!selectionPopup) {
+      selPopEl.innerHTML = '';
+      return;
+    }
+    const { word, x, y } = selectionPopup;
+    const clampedX = Math.max(10, Math.min(window.innerWidth - 260, x));
+    const clampedY = Math.max(10, y - 42);
+
+    selPopEl.innerHTML = `
+      <div class="ma-selpop" style="left:${Math.round(clampedX)}px;top:${Math.round(clampedY)}px;">
+        <button class="ma-btn saved" id="spSaveQuick" style="padding:4px 8px;font-size:11px;">⭐ Lưu "${escapeHtml(
+          word.length > 14 ? word.slice(0, 14) + '…' : word
+        )}"</button>
+        <button class="ma-btn primary" id="spSaveAi" style="padding:4px 8px;font-size:11px;" title="Dùng Gemini giải nghĩa riêng từ vừa tô đen rồi lưu">✨ Giải nghĩa + Lưu</button>
+      </div>
+    `;
+
+    selPopEl.querySelector('#spSaveQuick').onpointerdown = (e) => e.stopPropagation();
+    selPopEl.querySelector('#spSaveAi').onpointerdown = (e) => e.stopPropagation();
+
+    selPopEl.querySelector('#spSaveQuick').onclick = (e) => {
+      e.stopPropagation();
+      const cur = selectionPopup;
+      selectionPopup = null;
+      renderSelectionPopup();
+      if (cur) {
+        const isWholeSentence = cur.word === cur.contextOriginal || cur.word === cur.contextTranslated;
+        void saveVocabEntry({
+          word: cur.word,
+          reading: isWholeSentence ? cur.reading : '',
+          meaning: isWholeSentence ? cur.contextTranslated : cur.contextTranslated,
+          note: isWholeSentence ? cur.notes : '',
+          contextOriginal: cur.contextOriginal,
+          contextTranslated: cur.contextTranslated,
+        });
+      }
+    };
+
+    selPopEl.querySelector('#spSaveAi').onclick = (e) => {
+      e.stopPropagation();
+      const cur = selectionPopup;
+      selectionPopup = null;
+      renderSelectionPopup();
+      if (cur) {
+        void saveVocabEntry(
+          {
+            word: cur.word,
+            contextOriginal: cur.contextOriginal,
+            contextTranslated: cur.contextTranslated,
+          },
+          true
+        );
+      }
+    };
+  }
+
+  function handleCardTextSelection(e, meta) {
+    // Không bật popup khi đang kéo / resize
+    if (cardDragState || cardResizeState) return;
+    setTimeout(() => {
+      const sel = getShadowSelection();
+      const text = sel ? sel.toString().trim() : '';
+      if (!text || text.length > 260) {
+        if (selectionPopup) {
+          selectionPopup = null;
+          renderSelectionPopup();
+        }
+        return;
+      }
+
+      let x = e.clientX;
+      let y = e.clientY;
+      try {
+        if (sel.rangeCount > 0) {
+          const r = sel.getRangeAt(0).getBoundingClientRect();
+          if (r.width > 0 || r.height > 0) {
+            x = r.left;
+            y = r.top;
+          }
+        }
+      } catch {
+        // fallback mouse coords
+      }
+
+      selectionPopup = {
+        word: text,
+        x,
+        y,
+        contextOriginal: meta.originalText || '',
+        contextTranslated: meta.translatedText || '',
+        reading: meta.reading || '',
+        notes: meta.notes || '',
+      };
+      renderSelectionPopup();
+    }, 10);
+  }
+
   /* ================= Hình dạng bóng thoại SVG ================= */
   function buildCloudPath(x, y, w, h) {
     const cx = x + w / 2, cy = y + h / 2, rx = w / 2, ry = h / 2, bumps = 14;
@@ -210,22 +367,20 @@
     if (k === 'oval') {
       return `<ellipse cx="${x + w / 2}" cy="${y + h / 2}" rx="${Math.max(8, w / 2 + 2)}" ry="${Math.max(8, h / 2 + 2)}" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
     }
-    if (k === 'cloud') {
-      return `<path d="${buildCloudPath(x, y, w, h)}" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
-    }
-    if (k === 'spiky') {
-      return `<path d="${buildSpikyPath(x, y, w, h)}" fill="${fill}" stroke="${bc}" stroke-width="${bw}" stroke-linejoin="round" style="${style}" />`;
-    }
-    if (k === 'bg') {
-      return `<rect x="${x - 3}" y="${y - 3}" width="${w + 6}" height="${h + 6}" rx="8" stroke-dasharray="6 3" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
-    }
+    if (k === 'cloud') return `<path d="${buildCloudPath(x, y, w, h)}" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
+    if (k === 'spiky') return `<path d="${buildSpikyPath(x, y, w, h)}" fill="${fill}" stroke="${bc}" stroke-width="${bw}" stroke-linejoin="round" style="${style}" />`;
+    if (k === 'bg') return `<rect x="${x - 3}" y="${y - 3}" width="${w + 6}" height="${h + 6}" rx="8" stroke-dasharray="6 3" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
     return `<rect x="${x - 2}" y="${y - 2}" width="${w + 4}" height="${h + 4}" rx="4" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
   }
 
-  /* ================= Phân bên trái/phải + Tách khoảng cách cứng 14px ================= */
+  /* ================= Phân bên trái/phải (Khung to gấp đôi ~420px) + Tách 14px ================= */
+  function getBaseCardWidth() {
+    const base = Number(settings.defaultCardWidth) || 420;
+    return settings.viewMode === 'bilingual' ? base + 30 : base;
+  }
+
   function assignSides(blocks, absX, imgW, imgH) {
-    const viewMode = settings.viewMode || 'vi';
-    const cardW = viewMode === 'bilingual' ? 265 : 235;
+    const baseW = getBaseCardWidth();
     const gap = 14;
     const docW = Math.max(document.documentElement.clientWidth, absX + imgW);
 
@@ -237,6 +392,7 @@
       const bh = Math.max(16, ((ymax - ymin) / 1000) * imgH);
       const centerXNorm = (xmin + xmax) / 2;
       const side = centerXNorm < 500 ? 'left' : 'right';
+      const cardW = block.customSize?.w || baseW;
       return { block, idx, bx, by, bw, bh, centerXNorm, centerY: by + bh / 2, side, cardW };
     });
 
@@ -261,14 +417,13 @@
       }
     }
 
-    const rawLeftX = absX - cardW - gap;
-    const rawRightX = absX + imgW + gap;
-
     return [...left, ...right].map((it) => {
+      const rawLeftX = absX - it.cardW - gap;
+      const rawRightX = absX + imgW + gap;
       const baseX =
         it.side === 'left'
           ? Math.max(8, rawLeftX)
-          : Math.min(Math.max(8, docW - cardW - 8), rawRightX);
+          : Math.min(Math.max(8, docW - it.cardW - 8), rawRightX);
       const dx = it.block.customOffset?.dx || 0;
       return { ...it, cardX: Math.round(baseX + dx) };
     });
@@ -278,7 +433,7 @@
     if (entries.length === 0) return;
 
     entries.forEach((e) => {
-      e.h = Math.max(44, Math.ceil(e.el.offsetHeight));
+      e.h = Math.max(52, Math.ceil(e.el.offsetHeight));
       e.idealY = Math.max(0, e.item.centerY - e.h / 2);
       e.y = e.idealY;
     });
@@ -334,8 +489,6 @@
     style.textContent = `
       * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
       .ma-overlay-root { position: absolute; top: 0; left: 0; width: 0; height: 0; overflow: visible; z-index: 2147483642; }
-
-      /* Lớp Canvas trong suốt để kéo hình chữ nhật / vẽ khoanh vùng liên tục */
       .ma-draw-canvas {
         position: fixed; inset: 0; width: 100vw; height: 100vh;
         z-index: 2147483635; pointer-events: none; display: none;
@@ -356,52 +509,70 @@
       .ma-badge.err { background: rgba(136,19,55,0.95); border-color: #fb7185; color: #ffe4e6; }
 
       .ma-card {
-        position: absolute; pointer-events: auto; border-radius: 8px;
+        position: absolute; pointer-events: auto; border-radius: 10px;
         backdrop-filter: blur(10px); border: 1px solid rgba(148,163,184,0.38);
-        color: #f8fafc; line-height: 1.42; cursor: pointer; user-select: text;
+        color: #f8fafc; line-height: 1.48; cursor: default; user-select: text;
+        display: flex; flex-direction: column;
         transition: box-shadow 0.15s, border-color 0.15s;
       }
       .ma-card-head {
         display: flex; align-items: center; justify-content: space-between;
-        padding: 3px 7px; border-bottom: 1px solid rgba(148,163,184,0.2);
-        cursor: grab; font-size: 10px; color: #94a3b8;
+        padding: 5px 9px; border-bottom: 1px solid rgba(148,163,184,0.22);
+        cursor: grab; font-size: 11px; color: #94a3b8; user-select: none; flex-shrink: 0;
       }
       .ma-card-head:active { cursor: grabbing; }
-      .ma-card-tools { display: flex; align-items: center; gap: 3px; }
+      .ma-card-tools { display: flex; align-items: center; gap: 4px; }
       .ma-tbtn {
         background: transparent; border: none; color: #94a3b8; cursor: pointer;
-        padding: 2px 4px; border-radius: 4px; font-size: 11px; line-height: 1;
+        padding: 2px 5px; border-radius: 5px; font-size: 12px; line-height: 1;
       }
-      .ma-tbtn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+      .ma-tbtn:hover { background: rgba(255,255,255,0.14); color: #fff; }
       .ma-tbtn.on { color: #fcd34d; }
-      .ma-card-body { padding: 6px 9px; display: flex; flex-direction: column; gap: 5px; word-break: break-word; }
-      .ma-orig { color: #fde68a; font-weight: 600; border-bottom: 1px solid rgba(148,163,184,0.2); padding-bottom: 4px; }
-      .ma-read { color: #7dd3fc; font-size: 11px; margin-top: 2px; font-weight: 400; }
+      .ma-card-body {
+        padding: 9px 12px 14px; display: flex; flex-direction: column; gap: 6px;
+        word-break: break-word; overflow-y: auto; flex: 1;
+      }
+      .ma-orig { color: #fde68a; font-weight: 600; border-bottom: 1px solid rgba(148,163,184,0.22); padding-bottom: 5px; }
+      .ma-read { color: #7dd3fc; font-size: 0.84em; margin-top: 2px; font-weight: 400; }
       .ma-trans { color: #f8fafc; white-space: pre-wrap; }
       .ma-note {
-        font-size: 11px; color: #6ee7b7; background: rgba(6,78,59,0.45);
-        border: 1px solid rgba(16,185,129,0.25); border-radius: 5px; padding: 3px 6px;
+        font-size: 0.82em; color: #6ee7b7; background: rgba(6,78,59,0.45);
+        border: 1px solid rgba(16,185,129,0.25); border-radius: 6px; padding: 4px 8px;
       }
+
+      /* Tay nắm kéo góc thay đổi kích thước (Resize Handle) */
+      .ma-resize-handle {
+        position: absolute; right: 0; bottom: 0; width: 18px; height: 18px;
+        cursor: nwse-resize; z-index: 5; user-select: none;
+        background: linear-gradient(135deg, transparent 48%, rgba(148,163,184,0.55) 48%, rgba(148,163,184,0.55) 60%, transparent 60%, transparent 72%, rgba(56,189,248,0.85) 72%, rgba(56,189,248,0.85) 86%, transparent 86%);
+        border-bottom-right-radius: 9px;
+      }
+      .ma-resize-handle:hover {
+        background: linear-gradient(135deg, transparent 45%, #38bdf8 45%, #38bdf8 62%, transparent 62%, transparent 72%, #7dd3fc 72%, #7dd3fc 90%, transparent 90%);
+      }
+
+      /* Nút nổi khi tô đen từ vựng */
+      .ma-selpop {
+        position: fixed; z-index: 2147483646; pointer-events: auto;
+        display: flex; align-items: center; gap: 5px;
+        padding: 4px; border-radius: 10px;
+        background: rgba(9, 9, 11, 0.96); border: 1px solid rgba(251, 191, 36, 0.65);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+        backdrop-filter: blur(8px);
+      }
+
       .ma-hit { position: absolute; pointer-events: auto; cursor: pointer; z-index: 15; border-radius: 999px; }
       .ma-svg { position: absolute; pointer-events: none; overflow: visible; z-index: 12; }
 
-      /* Cục nút dịch nổi góc trên phải */
       .ma-dock-wrap {
         position: fixed; z-index: 2147483645; pointer-events: none;
         display: flex; flex-direction: column; align-items: center; gap: 6px;
       }
       .ma-dock {
-        pointer-events: auto;
-        background: rgba(15, 23, 42, 0.94);
-        border: 1px solid rgba(56, 189, 248, 0.55);
-        border-radius: 14px;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-        backdrop-filter: blur(12px);
-        overflow: hidden;
-        display: flex;
-        flex-direction: column;
-        width: 78px;
-        user-select: none;
+        pointer-events: auto; background: rgba(15, 23, 42, 0.94);
+        border: 1px solid rgba(56, 189, 248, 0.55); border-radius: 14px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); backdrop-filter: blur(12px);
+        overflow: hidden; display: flex; flex-direction: column; width: 78px; user-select: none;
       }
       .ma-dock-main {
         border: none; background: transparent; color: #f8fafc;
@@ -412,61 +583,40 @@
       .ma-dock-main:hover { background: rgba(56, 189, 248, 0.16); }
       .ma-dock-main:active { cursor: grabbing; }
       .ma-dock-main.stopping { background: rgba(225, 29, 72, 0.85); color: #fff; }
-      .ma-dock-logo {
-        width: 34px; height: 34px; border-radius: 9px; object-fit: contain;
-        background: rgba(255,255,255,0.08); pointer-events: none;
-      }
+      .ma-dock-logo { width: 34px; height: 34px; border-radius: 9px; object-fit: contain; background: rgba(255,255,255,0.08); pointer-events: none; }
       .ma-dock-dots {
         border: none; border-top: 1px solid rgba(148, 163, 184, 0.22);
         background: rgba(2, 6, 23, 0.45); color: #94a3b8;
         height: 24px; cursor: pointer; font-size: 14px; letter-spacing: 2px;
         display: flex; align-items: center; justify-content: center;
-        transition: background 0.15s, color 0.15s;
       }
       .ma-dock-dots:hover, .ma-dock-dots.open { background: #0284c7; color: #fff; }
 
       .ma-tool-pill {
-        pointer-events: auto; cursor: pointer;
-        font-size: 10px; font-weight: 700; white-space: nowrap;
-        padding: 3px 8px; border-radius: 999px;
-        background: rgba(2, 132, 199, 0.95); color: #fff;
+        pointer-events: auto; cursor: pointer; font-size: 10px; font-weight: 700; white-space: nowrap;
+        padding: 3px 8px; border-radius: 999px; background: rgba(2, 132, 199, 0.95); color: #fff;
         border: 1px solid #7dd3fc; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
       }
       .ma-tool-pill.lasso { background: rgba(147, 51, 234, 0.95); border-color: #d8b4fe; }
 
       .ma-menu {
-        position: absolute; top: 0; pointer-events: auto;
-        width: 262px;
-        background: rgba(15, 23, 42, 0.96);
-        border: 1px solid rgba(56, 189, 248, 0.45);
-        border-radius: 14px;
-        padding: 10px;
-        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
-        backdrop-filter: blur(14px);
-        color: #f4f4f5;
-        display: flex; flex-direction: column; gap: 8px;
-        font-size: 12px;
+        position: absolute; top: 0; pointer-events: auto; width: 266px;
+        background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(56, 189, 248, 0.45);
+        border-radius: 14px; padding: 10px; box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+        backdrop-filter: blur(14px); color: #f4f4f5;
+        display: flex; flex-direction: column; gap: 8px; font-size: 12px;
       }
       .ma-menu.left { right: 86px; }
       .ma-menu.right { left: 86px; }
 
       .ma-toast {
-        position: absolute; top: 0; pointer-events: auto;
-        width: 280px;
-        padding: 8px 10px;
-        border-radius: 10px;
-        font-size: 11.5px; line-height: 1.4;
-        background: rgba(15, 23, 42, 0.96);
-        border: 1px solid rgba(56, 189, 248, 0.5);
-        color: #e0f2fe;
+        position: absolute; top: 0; pointer-events: auto; width: 290px; padding: 8px 10px;
+        border-radius: 10px; font-size: 11.5px; line-height: 1.4;
+        background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(56, 189, 248, 0.5); color: #e0f2fe;
         box-shadow: 0 10px 26px rgba(0,0,0,0.6);
         display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
       }
-      .ma-toast.err {
-        background: rgba(76, 5, 25, 0.96);
-        border-color: #fb7185;
-        color: #ffe4e6;
-      }
+      .ma-toast.err { background: rgba(76, 5, 25, 0.96); border-color: #fb7185; color: #ffe4e6; }
       .ma-toast.left { right: 86px; }
       .ma-toast.right { left: 86px; }
 
@@ -477,7 +627,6 @@
       }
       .ma-btn:hover { background: #334155; }
       .ma-btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
-      .ma-btn.primary:hover { background: #0369a1; }
       .ma-btn.purple { background: #7e22ce; border-color: #c084fc; color: #fff; }
       .ma-btn.danger { background: #be123c; border-color: #fb7185; color: #fff; }
       .ma-btn.saved { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.5); color: #6ee7b7; }
@@ -487,10 +636,7 @@
         border-radius: 8px; padding: 6px 8px; font-size: 11.5px; font-weight: 600; outline: none;
       }
       .ma-pill-group { display: flex; background: #09090b; border: 1px solid #334155; border-radius: 8px; padding: 2px; gap: 2px; }
-      .ma-pill {
-        flex: 1; border: none; background: transparent; color: #94a3b8; border-radius: 6px;
-        padding: 4px 5px; font-size: 11px; font-weight: 600; cursor: pointer;
-      }
+      .ma-pill { flex: 1; border: none; background: transparent; color: #94a3b8; border-radius: 6px; padding: 4px 5px; font-size: 11px; font-weight: 600; cursor: pointer; }
       .ma-pill.on { background: #0284c7; color: #fff; }
 
       .ma-modal-bg {
@@ -503,26 +649,14 @@
         border: 1px solid #3f3f46; border-radius: 16px; color: #f4f4f5;
         display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,0.7);
       }
-      .ma-modal.sm { max-width: 460px; }
-      .ma-mhead {
-        padding: 12px 16px; border-bottom: 1px solid #27272a;
-        display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      }
+      .ma-modal.sm { max-width: 480px; }
+      .ma-mhead { padding: 12px 16px; border-bottom: 1px solid #27272a; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
       .ma-mtabs { display: flex; gap: 8px; padding: 0 16px; border-bottom: 1px solid #27272a; background: #121216; }
-      .ma-mtab {
-        border: none; border-bottom: 2px solid transparent; background: transparent;
-        color: #a1a1aa; padding: 10px 6px; font-size: 12px; font-weight: 700; cursor: pointer;
-      }
+      .ma-mtab { border: none; border-bottom: 2px solid transparent; background: transparent; color: #a1a1aa; padding: 10px 6px; font-size: 12px; font-weight: 700; cursor: pointer; }
       .ma-mtab.on { color: #38bdf8; border-bottom-color: #38bdf8; }
       .ma-mbody { padding: 14px 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
-      .ma-mfoot {
-        padding: 10px 16px; border-top: 1px solid #27272a; background: #18181b;
-        display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      }
-      .ma-input, .ma-textarea {
-        width: 100%; background: #09090b; border: 1px solid #3f3f46; color: #f4f4f5;
-        border-radius: 8px; padding: 7px 9px; font-size: 12px; outline: none;
-      }
+      .ma-mfoot { padding: 10px 16px; border-top: 1px solid #27272a; background: #18181b; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .ma-input, .ma-textarea { width: 100%; background: #09090b; border: 1px solid #3f3f46; color: #f4f4f5; border-radius: 8px; padding: 7px 9px; font-size: 12px; outline: none; }
       .ma-box { background: #0f0f13; border: 1px solid #27272a; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
       .ma-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
       .ma-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -539,6 +673,9 @@
     overlayLayer.className = 'ma-overlay-root';
     shadow.appendChild(overlayLayer);
 
+    selPopEl = document.createElement('div');
+    shadow.appendChild(selPopEl);
+
     dockWrapEl = document.createElement('div');
     shadow.appendChild(dockWrapEl);
 
@@ -548,12 +685,12 @@
     document.documentElement.appendChild(hostEl);
   }
 
-  /* ================= Công cụ Kéo khung chữ nhật & Vẽ khoanh vùng OCR thủ công ================= */
+  /* ================= Công cụ Kéo khung chữ nhật & Vẽ khoanh vùng ================= */
   let drawingSession = null;
 
   function syncDrawCanvasState() {
     if (!drawCanvasEl) return;
-    const enabled = isActive && selectTool !== 'none' && !contextModalOpen && !batchModalOpen;
+    const enabled = isActive && selectTool !== 'none' && activeModal === 'none';
     drawCanvasEl.className = `ma-draw-canvas ${enabled ? 'active' : ''}`;
     if (enabled) {
       drawCanvasEl.width = window.innerWidth;
@@ -602,17 +739,13 @@
   }
 
   async function finalizeRegionOCR(mode, cropRect, viewportPoints) {
-    // Ẩn tạm nét vẽ để ảnh chụp màn hình sạch 100% không dính đường nét đứt
     clearDrawCanvas();
     if (drawCanvasEl) drawCanvasEl.style.visibility = 'hidden';
-
-    // Đợi 2 frame cho trình duyệt vẽ sạch màn hình trước khi chụp
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
     const scrollX = window.scrollX;
     const scrollY = window.scrollY;
     const snipId = `snip-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-
     const absRect = {
       x: Math.round(cropRect.x + scrollX),
       y: Math.round(cropRect.y + scrollY),
@@ -624,7 +757,6 @@
       y: Math.round(p.y + scrollY),
     }));
 
-    // Chụp ngay trước khi thêm thẻ loading để không bị dính thẻ loading vào ảnh chụp!
     const reqPromise = sendBg({
       type: 'TRANSLATE_REGION',
       mode,
@@ -635,10 +767,9 @@
       storyContext,
     });
 
-    // Chờ 80ms để captureVisibleTab chụp xong rồi hiện thẻ loading + mở lại canvas vẽ
     setTimeout(() => {
       if (drawCanvasEl) drawCanvasEl.style.visibility = 'visible';
-      const snip = {
+      manualSnips.push({
         id: snipId,
         mode,
         absRect,
@@ -651,8 +782,8 @@
         error: '',
         expanded: false,
         customOffset: null,
-      };
-      manualSnips.push(snip);
+        customSize: null,
+      });
       selectedBlockKey = `snip::${snipId}`;
       renderOverlays();
     }, 90);
@@ -675,6 +806,7 @@
         error: '',
         expanded: false,
         customOffset: null,
+        customSize: null,
       };
       manualSnips.push(snip);
     }
@@ -700,17 +832,13 @@
       if (e.button !== 0 || selectTool === 'none') return;
       e.preventDefault();
       e.stopPropagation();
-
-      // Đóng menu ba chấm nếu đang mở
       if (menuOpen) {
         menuOpen = false;
         renderDock();
       }
-
       drawCanvasEl.width = window.innerWidth;
       drawCanvasEl.height = window.innerHeight;
       drawCanvasEl.setPointerCapture(e.pointerId);
-
       drawingSession = {
         mode: selectTool,
         startX: e.clientX,
@@ -740,16 +868,10 @@
       e.preventDefault();
       const sess = drawingSession;
       drawingSession = null;
-
-      try {
-        drawCanvasEl.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
+      try { drawCanvasEl.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
 
       let cropRect;
       let pts = [];
-
       if (sess.mode === 'rect') {
         const x = Math.min(sess.startX, sess.curX);
         const y = Math.min(sess.startY, sess.curY);
@@ -757,11 +879,7 @@
         const h = Math.abs(sess.curY - sess.startY);
         if (w < 14 || h < 14) {
           clearDrawCanvas();
-          // Click nhẹ ra ngoài -> bỏ chọn khung sáng hiện tại
-          if (selectedBlockKey) {
-            selectedBlockKey = null;
-            renderOverlays();
-          }
+          if (selectedBlockKey) { selectedBlockKey = null; renderOverlays(); }
           return;
         }
         cropRect = { x, y, w, h };
@@ -769,10 +887,7 @@
         pts = sess.points;
         if (pts.length < 4) {
           clearDrawCanvas();
-          if (selectedBlockKey) {
-            selectedBlockKey = null;
-            renderOverlays();
-          }
+          if (selectedBlockKey) { selectedBlockKey = null; renderOverlays(); }
           return;
         }
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -782,30 +897,23 @@
           if (p.x > maxX) maxX = p.x;
           if (p.y > maxY) maxY = p.y;
         });
-        const w = maxX - minX;
-        const h = maxY - minY;
-        if (w < 14 || h < 14) {
-          clearDrawCanvas();
-          return;
-        }
-        cropRect = { x: minX, y: minY, w, h };
+        if (maxX - minX < 14 || maxY - minY < 14) { clearDrawCanvas(); return; }
+        cropRect = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
       }
-
       void finalizeRegionOCR(sess.mode, cropRect, pts);
     });
   }
 
-  /* ================= Tìm ảnh manga & Khôi phục cache ================= */
+  /* ================= Tìm ảnh manga & Cache ================= */
   function findMangaImages() {
-    const imgs = Array.from(document.querySelectorAll('img'));
     const found = [];
-    imgs.forEach((img) => {
+    document.querySelectorAll('img').forEach((img) => {
       if (hostEl && hostEl.contains(img)) return;
       const rect = img.getBoundingClientRect();
-      const nw = img.naturalWidth || 0;
-      const nh = img.naturalHeight || 0;
-      const bigEnough = (nw >= 320 && nh >= 350) || (rect.width >= 300 && rect.height >= 350);
-      if (bigEnough && rect.width > 120 && rect.height > 150) found.push(img);
+      const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+      if (((nw >= 320 && nh >= 350) || (rect.width >= 300 && rect.height >= 350)) && rect.width > 120 && rect.height > 150) {
+        found.push(img);
+      }
     });
     return found;
   }
@@ -814,16 +922,13 @@
   function setupAutoScrollObserver() {
     if (autoScrollObs) autoScrollObs.disconnect();
     if (!isActive || !settings.autoTranslateOnScroll) return;
-
     autoScrollObs = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (!entry.isIntersecting) return;
           const img = entry.target;
           const rec = imgRecords.get(img);
-          if (rec && rec.status === 'idle' && rec.blocks.length === 0) {
-            void translateSingleImage(img, true);
-          }
+          if (rec && rec.status === 'idle' && rec.blocks.length === 0) void translateSingleImage(img, true);
         });
       },
       { rootMargin: '300px 0px' }
@@ -856,7 +961,6 @@
         cacheKeys: newKeys,
         contextKey: !storyContext ? getSeriesKey() : null,
       });
-
       if (res?.ok) {
         if (res.images) {
           found.forEach((img) => {
@@ -873,7 +977,6 @@
         }
       }
     }
-
     setupAutoScrollObserver();
     renderAll();
   }
@@ -909,11 +1012,8 @@
       rec.blocks = res.blocks || [];
       rec.status = 'done';
       rec.error = '';
-      if (res.switchedNotice) {
-        showToast(res.switchedNotice, false, 6000);
-      } else if (!silentToast) {
-        showToast(`✓ Đã dịch trang #${idx + 1} (${rec.blocks.length} ô thoại)`, false, 3000);
-      }
+      if (res.switchedNotice) showToast(res.switchedNotice, false, 6000);
+      else if (!silentToast) showToast(`✓ Đã dịch trang #${idx + 1} (${rec.blocks.length} ô thoại)`, false, 3000);
     } else {
       rec.status = 'error';
       rec.error = res?.error || 'Lỗi không xác định khi dịch ảnh.';
@@ -925,19 +1025,18 @@
   async function translateCurrentViewportImage() {
     await scanImagesAndRestoreCache();
     if (orderedImages.length === 0) {
-      showToast('Không thấy trang truyện tự động. Bạn có thể bấm ••• dùng Kéo khung / Vẽ vùng để OCR bất kỳ chỗ nào!', true, 5500);
+      showToast('Không thấy trang truyện tự động. Hãy bấm ••• dùng Kéo khung / Vẽ vùng để OCR bất kỳ chỗ nào!', true, 5500);
       return;
     }
     const curIdx = getCurrentViewportImageIndex();
     let targetImg = orderedImages[curIdx];
     const rec = imgRecords.get(targetImg);
-
     if (rec && rec.status === 'done' && rec.blocks.length > 0) {
-      const nextUntranslated = orderedImages.slice(curIdx + 1).find((im) => {
+      const next = orderedImages.slice(curIdx + 1).find((im) => {
         const r = imgRecords.get(im);
         return r && !(r.status === 'done' && r.blocks.length > 0);
       });
-      if (nextUntranslated) targetImg = nextUntranslated;
+      if (next) targetImg = next;
     }
     await translateSingleImage(targetImg, false);
   }
@@ -945,7 +1044,6 @@
   async function runBatchTranslateRange(startIdx, endIdx, skipCached, concurrency) {
     if (batchRunning) return;
     await scanImagesAndRestoreCache();
-
     const queue = [];
     for (let i = startIdx; i <= endIdx; i++) {
       const img = orderedImages[i];
@@ -954,7 +1052,6 @@
       if (skipCached && rec && rec.status === 'done' && rec.blocks.length > 0) continue;
       queue.push(img);
     }
-
     if (queue.length === 0) {
       showToast('Tất cả ảnh trong vùng chọn đều đã có bản dịch lưu sẵn!', false, 3500);
       return;
@@ -966,10 +1063,7 @@
 
     const step = Math.max(1, Math.min(3, concurrency || 2));
     for (let i = 0; i < queue.length; i += step) {
-      if (batchStop) {
-        showToast('Đã dừng dịch hàng loạt.', false, 3000);
-        break;
-      }
+      if (batchStop) { showToast('Đã dừng dịch hàng loạt.', false, 3000); break; }
       const chunk = queue.slice(i, i + step);
       showToast(`⏳ Đang dịch ${Math.min(queue.length, i + chunk.length)}/${queue.length} trang...`, false, 0);
       await Promise.allSettled(chunk.map((img) => translateSingleImage(img, true)));
@@ -980,8 +1074,9 @@
     renderDock();
   }
 
-  /* ================= Render Overlay Cards (Trang tự động + Các đoạn OCR thủ công) ================= */
+  /* ================= Kéo di chuyển & Kéo góc chỉnh kích thước (Drag + Resize) ================= */
   let cardDragState = null;
+  let cardResizeState = null;
   let dockDragState = null;
   let ignoreNextDockClick = false;
 
@@ -990,7 +1085,15 @@
       const dx = Math.round(cardDragState.origDx + (e.clientX - cardDragState.startX));
       const dy = Math.round(cardDragState.origDy + (e.clientY - cardDragState.startY));
       cardDragState.targetObj.customOffset = { dx, dy };
-      renderOverlays();
+      cardDragState.el.style.left = `${cardDragState.baseLeft + dx}px`;
+      cardDragState.el.style.top = `${cardDragState.baseTop + dy}px`;
+    }
+    if (cardResizeState) {
+      const w = Math.max(200, Math.min(820, Math.round(cardResizeState.origW + (e.clientX - cardResizeState.startX))));
+      const h = Math.max(70, Math.min(900, Math.round(cardResizeState.origH + (e.clientY - cardResizeState.startY))));
+      cardResizeState.targetObj.customSize = { w, h };
+      cardResizeState.el.style.width = `${w}px`;
+      cardResizeState.el.style.minHeight = `${h}px`;
     }
     if (dockDragState) {
       const dist = Math.hypot(e.clientX - dockDragState.startX, e.clientY - dockDragState.startY);
@@ -1000,10 +1103,7 @@
         const nextY = Math.max(8, Math.min(window.innerHeight - 96, dockDragState.origY + (e.clientY - dockDragState.startY)));
         dockPos = { x: Math.round(nextX), y: Math.round(nextY) };
         const wrap = dockWrapEl?.querySelector('.ma-dock-wrap');
-        if (wrap) {
-          wrap.style.left = `${dockPos.x}px`;
-          wrap.style.top = `${dockPos.y}px`;
-        }
+        if (wrap) { wrap.style.left = `${dockPos.x}px`; wrap.style.top = `${dockPos.y}px`; }
       }
     }
   });
@@ -1012,9 +1112,14 @@
     if (cardDragState) {
       const { rec } = cardDragState;
       cardDragState = null;
-      if (rec) {
-        void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
-      }
+      if (rec) void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+      renderOverlays();
+    }
+    if (cardResizeState) {
+      const { rec } = cardResizeState;
+      cardResizeState = null;
+      if (rec) void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+      renderOverlays();
     }
     if (dockDragState) {
       const wasMoved = dockDragState.moved;
@@ -1027,6 +1132,98 @@
     }
   });
 
+  /* ================= Render thẻ dịch chung (tự động + thủ công) ================= */
+  function attachCardInteractiveEvents(card, opts) {
+    const { rec, targetObj, isManual, onCloseManual, onToggleExpand } = opts;
+
+    // Tô đen bất kỳ chữ nào trong thẻ -> bật nút nổi Lưu từ vựng!
+    const body = card.querySelector('.ma-card-body');
+    body.addEventListener('mouseup', (e) => {
+      handleCardTextSelection(e, {
+        originalText: targetObj.originalText,
+        translatedText: targetObj.translatedText,
+        reading: targetObj.reading,
+        notes: targetObj.notes,
+      });
+    });
+
+    // Kéo thanh tiêu đề để di chuyển tự do đi bất kỳ đâu
+    const head = card.querySelector('.ma-card-head');
+    head.onpointerdown = (e) => {
+      if (e.target.closest('.ma-tbtn')) return;
+      e.stopPropagation();
+      const curLeft = parseInt(card.style.left, 10) || 0;
+      const curTop = parseInt(card.style.top, 10) || 0;
+      const origDx = targetObj.customOffset?.dx || 0;
+      const origDy = targetObj.customOffset?.dy || 0;
+      cardDragState = {
+        rec,
+        targetObj,
+        el: card,
+        startX: e.clientX,
+        startY: e.clientY,
+        origDx,
+        origDy,
+        baseLeft: curLeft - origDx,
+        baseTop: curTop - origDy,
+      };
+    };
+
+    // Kéo góc dưới phải để thay đổi kích thước (Resize) tự do
+    const resizer = card.querySelector('.ma-resize-handle');
+    resizer.onpointerdown = (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      cardResizeState = {
+        rec,
+        targetObj,
+        el: card,
+        startX: e.clientX,
+        startY: e.clientY,
+        origW: card.offsetWidth,
+        origH: card.offsetHeight,
+      };
+    };
+
+    // Các nút công cụ trên thanh tiêu đề thẻ
+    card.querySelectorAll('.ma-tbtn').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const act = btn.getAttribute('data-act');
+        if (act === 'toggle') {
+          onToggleExpand();
+        } else if (act === 'save') {
+          const wordToSave = targetObj.originalText || targetObj.translatedText;
+          if (wordToSave) {
+            void saveVocabEntry({
+              word: wordToSave,
+              reading: targetObj.reading || '',
+              meaning: targetObj.translatedText || '',
+              note: targetObj.notes || '',
+              contextOriginal: targetObj.originalText || '',
+              contextTranslated: targetObj.translatedText || '',
+            });
+          }
+        } else if (act === 'speak') {
+          speakText(targetObj.originalText || targetObj.translatedText);
+        } else if (act === 'dict') {
+          openDictionary(targetObj.originalText || targetObj.translatedText);
+        } else if (act === 'copy') {
+          void navigator.clipboard?.writeText(targetObj.originalText || targetObj.translatedText);
+          btn.textContent = '✓';
+          setTimeout(() => (btn.textContent = '📋'), 1000);
+        } else if (act === 'reset') {
+          delete targetObj.customOffset;
+          delete targetObj.customSize;
+          if (rec) void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+          renderOverlays();
+        } else if (act === 'close' && isManual) {
+          onCloseManual();
+        }
+      };
+    });
+  }
+
   function renderManualSnips() {
     if (hideOverlays || manualSnips.length === 0) return;
 
@@ -1034,15 +1231,15 @@
     const bc = settings.highlightBorderColor || '#38bdf8';
     const bw = settings.highlightBorderWidth ?? 2.5;
     const fill = hexToRgba(settings.highlightFillColor || '#38bdf8', settings.highlightFillOpacity ?? 0.2);
-    const cardW = viewMode === 'bilingual' ? 275 : 245;
+    const defaultW = getBaseCardWidth();
     const docW = document.documentElement.clientWidth;
 
     manualSnips.forEach((snip, idx) => {
       const sKey = `snip::${snip.id}`;
       const isSel = selectedBlockKey === sKey;
       const r = snip.absRect;
+      const cardW = snip.customSize?.w || defaultW;
 
-      // Vẽ khung sáng đúng hình đã kéo / đã vẽ khi thẻ OCR thủ công được chọn
       if (isSel) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('class', 'ma-svg');
@@ -1050,7 +1247,6 @@
         svg.setAttribute('height', String(r.h + 16));
         svg.style.left = `${r.x - 8}px`;
         svg.style.top = `${r.y - 8}px`;
-
         const glowStyle = `filter:drop-shadow(0 0 8px ${hexToRgba(bc, 0.78)});`;
         if (snip.mode === 'lasso' && snip.absPoints.length >= 3) {
           const ptsStr = snip.absPoints.map((p) => `${p.x - (r.x - 8)},${p.y - (r.y - 8)}`).join(' ');
@@ -1061,13 +1257,9 @@
         overlayLayer.appendChild(svg);
       }
 
-      // Đặt thẻ ngay cạnh phải (hoặc cạnh trái nếu sát mép phải màn hình)
       const preferRight = r.x + r.w + 14 + cardW <= docW - 8;
-      const baseX = preferRight
-        ? r.x + r.w + 14
-        : Math.max(8, r.x - cardW - 14);
+      const baseX = preferRight ? r.x + r.w + 14 : Math.max(8, r.x - cardW - 14);
       const baseY = Math.max(8, r.y);
-
       const dx = snip.customOffset?.dx || 0;
       const dy = snip.customOffset?.dy || 0;
 
@@ -1077,25 +1269,22 @@
       card.style.left = `${Math.round(baseX + dx)}px`;
       card.style.top = `${Math.round(baseY + dy)}px`;
       card.style.width = `${cardW}px`;
+      if (snip.customSize?.h) card.style.minHeight = `${snip.customSize.h}px`;
       card.style.zIndex = isSel ? '60' : String(50 + idx);
-      card.style.fontSize = `${settings.cardFontSize || 13}px`;
+      card.style.fontSize = `${settings.cardFontSize || 16}px`;
       card.style.backgroundColor = `rgba(15, 23, 42, ${settings.cardOpacity ?? 0.94})`;
       card.style.borderColor = isSel ? bc : 'rgba(192, 132, 252, 0.6)';
-      card.style.boxShadow = isSel
-        ? `0 0 18px ${hexToRgba(bc, 0.45)}`
-        : '0 10px 26px rgba(0,0,0,0.55)';
+      card.style.boxShadow = isSel ? `0 0 18px ${hexToRgba(bc, 0.45)}` : '0 10px 26px rgba(0,0,0,0.55)';
 
+      const hasCustom = Boolean(snip.customOffset || snip.customSize);
       const origHtml =
         showOrig && snip.originalText
           ? `<div class="ma-orig">${escapeHtml(snip.originalText)}${
               snip.reading ? `<div class="ma-read">${escapeHtml(snip.reading)}</div>` : ''
             }</div>`
           : '';
-
       const noteHtml =
-        showOrig && snip.notes
-          ? `<div class="ma-note">💡 ${escapeHtml(snip.notes)}</div>`
-          : '';
+        showOrig && snip.notes ? `<div class="ma-note">💡 ${escapeHtml(snip.notes)}</div>` : '';
 
       card.innerHTML = `
         <div class="ma-card-head">
@@ -1103,18 +1292,10 @@
             ⋮⋮ ${snip.mode === 'lasso' ? '✎ Vẽ vùng' : '▭ Khung'} #${idx + 1}
           </span>
           <div class="ma-card-tools">
-            ${
-              viewMode !== 'bilingual' && snip.originalText
-                ? `<button class="ma-tbtn ${showOrig ? 'on' : ''}" data-act="toggle" title="Bật/tắt câu gốc">文</button>`
-                : ''
-            }
-            ${
-              snip.originalText
-                ? `<button class="ma-tbtn" data-act="speak" title="Phát âm câu gốc">🔊</button>
-                   <button class="ma-tbtn" data-act="dict" title="Tra từ điển">🔍</button>
-                   <button class="ma-tbtn" data-act="copy" title="Copy câu gốc">📋</button>`
-                : ''
-            }
+            ${viewMode !== 'bilingual' && snip.originalText ? `<button class="ma-tbtn ${showOrig ? 'on' : ''}" data-act="toggle" title="Bật/tắt câu gốc">文</button>` : ''}
+            ${snip.status === 'done' ? `<button class="ma-tbtn" data-act="save" title="Lưu cả câu này vào Sổ từ (hoặc tô đen 1 từ để lưu riêng)" style="color:#fbbf24;">⭐</button>` : ''}
+            ${snip.originalText ? `<button class="ma-tbtn" data-act="speak" title="Phát âm">🔊</button><button class="ma-tbtn" data-act="dict" title="Tra từ điển">🔍</button><button class="ma-tbtn" data-act="copy" title="Copy">📋</button>` : ''}
+            ${hasCustom ? `<button class="ma-tbtn" data-act="reset" title="Đặt lại vị trí & kích thước">↺</button>` : ''}
             <button class="ma-tbtn" data-act="close" title="Đóng thẻ này" style="color:#fb7185;">✕</button>
           </div>
         </div>
@@ -1123,49 +1304,29 @@
           <div class="ma-trans">${escapeHtml(snip.translatedText)}</div>
           ${noteHtml}
         </div>
+        <div class="ma-resize-handle" title="Kéo góc để thay đổi kích thước khung"></div>
       `;
 
       card.onclick = (e) => {
         e.stopPropagation();
+        if (getShadowSelection()) return; // Không bỏ chọn khi đang tô đen chữ
         selectedBlockKey = isSel ? null : sKey;
         renderOverlays();
       };
 
-      const head = card.querySelector('.ma-card-head');
-      head.onpointerdown = (e) => {
-        if (e.target.closest('.ma-tbtn')) return;
-        e.stopPropagation();
-        cardDragState = {
-          rec: null,
-          targetObj: snip,
-          startX: e.clientX,
-          startY: e.clientY,
-          origDx: snip.customOffset?.dx || 0,
-          origDy: snip.customOffset?.dy || 0,
-        };
-      };
-
-      card.querySelectorAll('.ma-tbtn').forEach((btn) => {
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          const act = btn.getAttribute('data-act');
-          if (act === 'toggle') {
-            snip.expanded = !snip.expanded;
-            renderOverlays();
-          } else if (act === 'speak') {
-            speakText(snip.originalText);
-          } else if (act === 'dict') {
-            openDictionary(snip.originalText);
-          } else if (act === 'copy') {
-            void navigator.clipboard?.writeText(snip.originalText);
-            btn.textContent = '✓';
-            setTimeout(() => (btn.textContent = '📋'), 1000);
-          } else if (act === 'close') {
-            manualSnips = manualSnips.filter((s) => s.id !== snip.id);
-            if (selectedBlockKey === sKey) selectedBlockKey = null;
-            renderOverlays();
-          }
-        };
+      attachCardInteractiveEvents(card, {
+        rec: null,
+        targetObj: snip,
+        isManual: true,
+        onToggleExpand: () => {
+          snip.expanded = !snip.expanded;
+          renderOverlays();
+        },
+        onCloseManual: () => {
+          manualSnips = manualSnips.filter((s) => s.id !== snip.id);
+          if (selectedBlockKey === sKey) selectedBlockKey = null;
+          renderOverlays();
+        },
       });
 
       overlayLayer.appendChild(card);
@@ -1226,9 +1387,7 @@
         const bKey = `${rec.key}::${c.block.id}`;
         const isSel = selectedBlockKey === bKey;
         const isHov = viewMode === 'hover' && hoveredBlockKey === bKey;
-        if (isSel || isHov) {
-          svgPieces.push(renderHighlightSvgShape(c.block.shape, c.bx, c.by, c.bw, c.bh));
-        }
+        if (isSel || isHov) svgPieces.push(renderHighlightSvgShape(c.block.shape, c.bx, c.by, c.bw, c.bh));
       });
 
       if (svgPieces.length > 0) {
@@ -1242,7 +1401,6 @@
         overlayLayer.appendChild(svg);
       }
 
-      // Khi không bật chế độ vẽ vùng chọn thì mới gắn hitbox bấm trực tiếp lên bóng thoại
       if (selectTool === 'none') {
         items.forEach((c) => {
           const bKey = `${rec.key}::${c.block.id}`;
@@ -1253,16 +1411,10 @@
           hit.style.width = `${Math.round(c.bw)}px`;
           hit.style.height = `${Math.round(c.bh)}px`;
           hit.onmouseenter = () => {
-            if (viewMode === 'hover') {
-              hoveredBlockKey = bKey;
-              renderOverlays();
-            }
+            if (viewMode === 'hover') { hoveredBlockKey = bKey; renderOverlays(); }
           };
           hit.onmouseleave = () => {
-            if (viewMode === 'hover' && hoveredBlockKey === bKey) {
-              hoveredBlockKey = null;
-              renderOverlays();
-            }
+            if (viewMode === 'hover' && hoveredBlockKey === bKey) { hoveredBlockKey = null; renderOverlays(); }
           };
           hit.onclick = (e) => {
             e.stopPropagation();
@@ -1288,9 +1440,10 @@
         card.style.left = `${c.cardX}px`;
         card.style.top = `${Math.round(absY + c.by)}px`;
         card.style.width = `${c.cardW}px`;
+        if (c.block.customSize?.h) card.style.minHeight = `${c.block.customSize.h}px`;
         card.style.zIndex = isSel ? '45' : String(25 + c.idx);
-        card.style.fontSize = `${settings.cardFontSize || 13}px`;
-        card.style.backgroundColor = `rgba(15, 23, 42, ${settings.cardOpacity ?? 0.92})`;
+        card.style.fontSize = `${settings.cardFontSize || 16}px`;
+        card.style.backgroundColor = `rgba(15, 23, 42, ${settings.cardOpacity ?? 0.93})`;
         if (isSel) {
           card.style.borderColor = bc;
           card.style.boxShadow = `0 0 18px ${hexToRgba(bc, 0.45)}`;
@@ -1298,17 +1451,15 @@
           card.style.boxShadow = '0 8px 22px rgba(0,0,0,0.45)';
         }
 
+        const hasCustom = Boolean(c.block.customOffset || c.block.customSize);
         const origHtml =
           showOrig && c.block.originalText
             ? `<div class="ma-orig">${escapeHtml(c.block.originalText)}${
                 c.block.reading ? `<div class="ma-read">${escapeHtml(c.block.reading)}</div>` : ''
               }</div>`
             : '';
-
         const noteHtml =
-          showOrig && c.block.notes
-            ? `<div class="ma-note">💡 ${escapeHtml(c.block.notes)}</div>`
-            : '';
+          showOrig && c.block.notes ? `<div class="ma-note">💡 ${escapeHtml(c.block.notes)}</div>` : '';
 
         card.innerHTML = `
           <div class="ma-card-head">
@@ -1316,23 +1467,10 @@
               c.block.shape === 'bg' ? ' · nền' : ''
             }</span>
             <div class="ma-card-tools">
-              ${
-                viewMode !== 'bilingual'
-                  ? `<button class="ma-tbtn ${showOrig ? 'on' : ''}" data-act="toggle" title="Bật/tắt câu gốc">文</button>`
-                  : ''
-              }
-              ${
-                c.block.originalText
-                  ? `<button class="ma-tbtn" data-act="speak" title="Phát âm câu gốc">🔊</button>
-                     <button class="ma-tbtn" data-act="dict" title="Tra từ điển">🔍</button>
-                     <button class="ma-tbtn" data-act="copy" title="Copy câu gốc">📋</button>`
-                  : ''
-              }
-              ${
-                c.block.customOffset
-                  ? `<button class="ma-tbtn" data-act="reset" title="Về vị trí tự động">↺</button>`
-                  : ''
-              }
+              ${viewMode !== 'bilingual' ? `<button class="ma-tbtn ${showOrig ? 'on' : ''}" data-act="toggle" title="Bật/tắt câu gốc">文</button>` : ''}
+              <button class="ma-tbtn" data-act="save" title="Lưu cả câu này vào Sổ từ (hoặc tô đen 1 từ để lưu riêng)" style="color:#fbbf24;">⭐</button>
+              ${c.block.originalText ? `<button class="ma-tbtn" data-act="speak" title="Phát âm">🔊</button><button class="ma-tbtn" data-act="dict" title="Tra từ điển">🔍</button><button class="ma-tbtn" data-act="copy" title="Copy câu gốc">📋</button>` : ''}
+              ${hasCustom ? `<button class="ma-tbtn" data-act="reset" title="Đặt lại vị trí & kích thước">↺</button>` : ''}
             </div>
           </div>
           <div class="ma-card-body">
@@ -1340,49 +1478,24 @@
             <div class="ma-trans">${escapeHtml(c.block.translatedText)}</div>
             ${noteHtml}
           </div>
+          <div class="ma-resize-handle" title="Kéo góc để thay đổi kích thước khung"></div>
         `;
 
         card.onclick = (e) => {
           e.stopPropagation();
-          selectedBlockKey = selectedBlockKey === bKey ? null : bKey;
+          if (getShadowSelection()) return;
+          selectedBlockKey = isSel ? null : bKey;
           renderOverlays();
         };
 
-        const head = card.querySelector('.ma-card-head');
-        head.onpointerdown = (e) => {
-          if (e.target.closest('.ma-tbtn')) return;
-          e.stopPropagation();
-          cardDragState = {
-            rec,
-            targetObj: c.block,
-            startX: e.clientX,
-            startY: e.clientY,
-            origDx: c.block.customOffset?.dx || 0,
-            origDy: c.block.customOffset?.dy || 0,
-          };
-        };
-
-        card.querySelectorAll('.ma-tbtn').forEach((btn) => {
-          btn.onclick = (e) => {
-            e.stopPropagation();
-            const act = btn.getAttribute('data-act');
-            if (act === 'toggle') {
-              rec.expanded[c.block.id] = !rec.expanded[c.block.id];
-              renderOverlays();
-            } else if (act === 'speak') {
-              speakText(c.block.originalText);
-            } else if (act === 'dict') {
-              openDictionary(c.block.originalText);
-            } else if (act === 'copy') {
-              void navigator.clipboard?.writeText(c.block.originalText);
-              btn.textContent = '✓';
-              setTimeout(() => (btn.textContent = '📋'), 1000);
-            } else if (act === 'reset') {
-              delete c.block.customOffset;
-              void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
-              renderOverlays();
-            }
-          };
+        attachCardInteractiveEvents(card, {
+          rec,
+          targetObj: c.block,
+          isManual: false,
+          onToggleExpand: () => {
+            rec.expanded[c.block.id] = !rec.expanded[c.block.id];
+            renderOverlays();
+          },
         });
 
         overlayLayer.appendChild(card);
@@ -1395,11 +1508,10 @@
       layoutMeasuredCardsOnSide(rightMeasured, absY, rect.height);
     });
 
-    // Vẽ thêm các thẻ OCR vùng chọn thủ công (Kéo khung chữ nhật & Vẽ khoanh vùng)
     renderManualSnips();
   }
 
-  /* ================= Cục nút nổi góc trên phải + Dấu ba chấm mở thanh công cụ ================= */
+  /* ================= Cục nút nổi góc trên phải + Menu dấu ba chấm ================= */
   function renderDock() {
     if (!dockWrapEl) return;
     if (!isActive) {
@@ -1408,21 +1520,14 @@
       return;
     }
 
-    if (dockPos.x === null) {
-      dockPos.x = Math.max(12, window.innerWidth - 96);
-    }
+    if (dockPos.x === null) dockPos.x = Math.max(12, window.innerWidth - 96);
     const clampedX = Math.max(8, Math.min(window.innerWidth - 88, dockPos.x));
     const clampedY = Math.max(8, Math.min(window.innerHeight - 96, dockPos.y));
     const popSide = clampedX > window.innerWidth * 0.5 ? 'left' : 'right';
 
     const vm = settings.viewMode || 'vi';
     const genreOpts = genres
-      .map(
-        (g) =>
-          `<option value="${g.id}" ${settings.genre === g.id ? 'selected' : ''}>${escapeHtml(
-            g.label
-          )}</option>`
-      )
+      .map((g) => `<option value="${g.id}" ${settings.genre === g.id ? 'selected' : ''}>${escapeHtml(g.label)}</option>`)
       .join('');
 
     const ctxCls = storyContext ? (contextSaved ? 'saved' : 'temp') : '';
@@ -1433,33 +1538,23 @@
         <div class="ma-menu ${popSide}">
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <span style="font-size:11px;font-weight:700;color:#38bdf8;">CÔNG CỤ DỊCH (${orderedImages.length} trang)</span>
-            <button class="ma-tbtn" id="mCloseMenu" title="Thu gọn">✕</button>
+            <button class="ma-tbtn" id="mCloseMenu">✕</button>
           </div>
 
           <button class="ma-btn primary" id="mBatch">⚡ Dịch hàng loạt (+10, 20, 30...)</button>
-          <button class="ma-btn ${ctxCls}" id="mCtx">${ctxLabel}</button>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <button class="ma-btn ${ctxCls}" id="mCtx">${ctxLabel}</button>
+            <button class="ma-btn temp" id="mVocab">⭐ Sổ từ (${vocabCount})</button>
+          </div>
 
-          <!-- 2 công cụ OCR vùng chọn thủ công dùng liên tục -->
           <div style="border-top:1px solid #27272a;padding-top:7px;display:flex;flex-direction:column;gap:5px;">
             <div style="font-size:10px;color:#94a3b8;font-weight:700;">OCR ĐOẠN THOẠI BẤT KỲ (DÙNG LIÊN TỤC):</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
-              <button class="ma-btn ${selectTool === 'rect' ? 'primary' : ''}" id="mToolRect" title="Kéo thả hình chữ nhật quanh thoại bất kỳ để OCR & dịch">
-                ▭ Kéo khung${selectTool === 'rect' ? ' ✓' : ''}
-              </button>
-              <button class="ma-btn ${selectTool === 'lasso' ? 'purple' : ''}" id="mToolLasso" title="Vẽ khoanh tự do quanh câu thoại để OCR chính xác">
-                ✎ Vẽ vùng${selectTool === 'lasso' ? ' ✓' : ''}
-              </button>
+              <button class="ma-btn ${selectTool === 'rect' ? 'primary' : ''}" id="mToolRect">▭ Kéo khung${selectTool === 'rect' ? ' ✓' : ''}</button>
+              <button class="ma-btn ${selectTool === 'lasso' ? 'purple' : ''}" id="mToolLasso">✎ Vẽ vùng${selectTool === 'lasso' ? ' ✓' : ''}</button>
             </div>
-            ${
-              selectTool !== 'none'
-                ? `<button class="ma-btn danger" id="mToolOff" style="padding:4px 8px;font-size:11px;">⏹ Tắt chế độ chọn vùng</button>`
-                : ''
-            }
-            ${
-              manualSnips.length > 0
-                ? `<button class="ma-btn" id="mClearSnips" style="padding:4px 8px;font-size:11px;">🧹 Xóa ${manualSnips.length} thẻ OCR thủ công</button>`
-                : ''
-            }
+            ${selectTool !== 'none' ? `<button class="ma-btn danger" id="mToolOff" style="padding:4px 8px;font-size:11px;">⏹ Tắt chế độ chọn vùng</button>` : ''}
+            ${manualSnips.length > 0 ? `<button class="ma-btn" id="mClearSnips" style="padding:4px 8px;font-size:11px;">🧹 Xóa ${manualSnips.length} thẻ OCR thủ công</button>` : ''}
           </div>
 
           <div style="border-top:1px solid #27272a;padding-top:7px;">
@@ -1486,29 +1581,22 @@
 
     const toastHtml =
       !menuOpen && toastState.text
-        ? `
-          <div class="ma-toast ${popSide} ${toastState.isError ? 'err' : ''}">
-            <span>${escapeHtml(toastState.text)}</span>
-            <button class="ma-tbtn" id="mToastClose" style="color:inherit;">✕</button>
-          </div>
-        `
+        ? `<div class="ma-toast ${popSide} ${toastState.isError ? 'err' : ''}"><span>${escapeHtml(toastState.text)}</span><button class="ma-tbtn" id="mToastClose" style="color:inherit;">✕</button></div>`
         : '';
 
     const toolPillHtml =
       selectTool !== 'none'
-        ? `<button class="ma-tool-pill ${selectTool === 'lasso' ? 'lasso' : ''}" id="dockToolPill" title="Đang bật chế độ chọn vùng OCR (Bấm vào đây hoặc vào ••• để tắt)">
-            ${selectTool === 'lasso' ? '✎ Vẽ vùng · ✕' : '▭ Kéo khung · ✕'}
-           </button>`
+        ? `<button class="ma-tool-pill ${selectTool === 'lasso' ? 'lasso' : ''}" id="dockToolPill">${selectTool === 'lasso' ? '✎ Vẽ vùng · ✕' : '▭ Kéo khung · ✕'}</button>`
         : '';
 
     dockWrapEl.innerHTML = `
       <div class="ma-dock-wrap" style="left:${clampedX}px;top:${clampedY}px;">
         <div class="ma-dock">
-          <button class="ma-dock-main ${batchRunning ? 'stopping' : ''}" id="dockMainBtn" title="Bấm để dịch trang hiện tại · Giữ kéo để di chuyển tự do">
+          <button class="ma-dock-main ${batchRunning ? 'stopping' : ''}" id="dockMainBtn" title="Bấm để dịch · Giữ kéo để di chuyển tự do">
             <img src="${LOGO_URL}" class="ma-dock-logo" id="dockLogoImg" alt="" />
             <span>${batchRunning ? '⏹ Dừng' : 'Dịch'}</span>
           </button>
-          <button class="ma-dock-dots ${menuOpen ? 'open' : ''}" id="dockDotsBtn" title="Mở thêm thanh công cụ">•••</button>
+          <button class="ma-dock-dots ${menuOpen ? 'open' : ''}" id="dockDotsBtn" title="Mở thanh công cụ">•••</button>
         </div>
         ${toolPillHtml}
         ${menuHtml}
@@ -1519,32 +1607,18 @@
     syncDrawCanvasState();
 
     const logoImg = dockWrapEl.querySelector('#dockLogoImg');
-    if (logoImg) {
-      logoImg.onerror = () => {
-        logoImg.style.display = 'none';
-      };
-    }
+    if (logoImg) logoImg.onerror = () => (logoImg.style.display = 'none');
 
     const mainBtn = dockWrapEl.querySelector('#dockMainBtn');
     mainBtn.onpointerdown = (e) => {
       e.stopPropagation();
-      dockDragState = {
-        startX: e.clientX,
-        startY: e.clientY,
-        origX: clampedX,
-        origY: clampedY,
-        moved: false,
-      };
+      dockDragState = { startX: e.clientX, startY: e.clientY, origX: clampedX, origY: clampedY, moved: false };
     };
-
     mainBtn.onclick = (e) => {
       e.stopPropagation();
       if (ignoreNextDockClick) return;
-      if (batchRunning) {
-        batchStop = true;
-      } else {
-        void translateCurrentViewportImage();
-      }
+      if (batchRunning) batchStop = true;
+      else void translateCurrentViewportImage();
     };
 
     dockWrapEl.querySelector('#dockDotsBtn').onclick = (e) => {
@@ -1566,86 +1640,52 @@
     }
 
     const toastClose = dockWrapEl.querySelector('#mToastClose');
-    if (toastClose) {
-      toastClose.onclick = (e) => {
-        e.stopPropagation();
-        toastState = { text: '', isError: false };
-        renderDock();
-      };
-    }
+    if (toastClose) toastClose.onclick = (e) => { e.stopPropagation(); toastState = { text: '', isError: false }; renderDock(); };
 
     if (menuOpen) {
-      dockWrapEl.querySelector('#mCloseMenu').onclick = () => {
-        menuOpen = false;
-        renderDock();
-      };
+      dockWrapEl.querySelector('#mCloseMenu').onclick = () => { menuOpen = false; renderDock(); };
       dockWrapEl.querySelector('#mBatch').onclick = async () => {
         menuOpen = false;
         await scanImagesAndRestoreCache();
-        contextModalOpen = false;
-        batchModalOpen = true;
+        activeModal = 'batch';
         renderDock();
         renderBatchModal(true);
       };
       dockWrapEl.querySelector('#mCtx').onclick = () => {
         menuOpen = false;
-        batchModalOpen = false;
-        contextModalOpen = true;
+        activeModal = 'context';
         renderDock();
         renderContextModal();
       };
-
+      dockWrapEl.querySelector('#mVocab').onclick = async () => {
+        menuOpen = false;
+        const res = await sendBg({ type: 'GET_VOCAB_LIST' });
+        vocabListCache = res?.vocab || [];
+        vocabCount = vocabListCache.length;
+        activeModal = 'vocab';
+        renderDock();
+        renderVocabModal();
+      };
       dockWrapEl.querySelector('#mToolRect').onclick = () => {
         selectTool = selectTool === 'rect' ? 'none' : 'rect';
         menuOpen = false;
         drawingSession = null;
         clearDrawCanvas();
-        showToast(
-          selectTool === 'rect'
-            ? '▭ Đã bật Kéo khung chữ nhật! Giữ chuột trái kéo quanh thoại bất kỳ để OCR & dịch (dùng liên tục).'
-            : 'Đã tắt chế độ Kéo khung chữ nhật.',
-          false,
-          4500
-        );
+        showToast(selectTool === 'rect' ? '▭ Đã bật Kéo khung chữ nhật! Giữ chuột trái kéo quanh thoại để OCR (dùng liên tục).' : 'Đã tắt Kéo khung.', false, 4500);
         renderAll();
       };
-
       dockWrapEl.querySelector('#mToolLasso').onclick = () => {
         selectTool = selectTool === 'lasso' ? 'none' : 'lasso';
         menuOpen = false;
         drawingSession = null;
         clearDrawCanvas();
-        showToast(
-          selectTool === 'lasso'
-            ? '✎ Đã bật Vẽ khoanh vùng tự do! Giữ chuột trái vẽ quanh câu thoại để OCR chính xác (dùng liên tục).'
-            : 'Đã tắt chế độ Vẽ vùng.',
-          false,
-          4500
-        );
+        showToast(selectTool === 'lasso' ? '✎ Đã bật Vẽ khoanh vùng tự do! Giữ chuột trái vẽ quanh thoại để OCR (dùng liên tục).' : 'Đã tắt Vẽ vùng.', false, 4500);
         renderAll();
       };
-
       const offBtn = dockWrapEl.querySelector('#mToolOff');
-      if (offBtn) {
-        offBtn.onclick = () => {
-          selectTool = 'none';
-          menuOpen = false;
-          drawingSession = null;
-          clearDrawCanvas();
-          showToast('Đã tắt chế độ chọn vùng OCR.', false, 2000);
-          renderAll();
-        };
-      }
-
+      if (offBtn) offBtn.onclick = () => { selectTool = 'none'; menuOpen = false; drawingSession = null; clearDrawCanvas(); renderAll(); };
       const clearSnipsBtn = dockWrapEl.querySelector('#mClearSnips');
-      if (clearSnipsBtn) {
-        clearSnipsBtn.onclick = () => {
-          manualSnips = [];
-          if (selectedBlockKey?.startsWith('snip::')) selectedBlockKey = null;
-          menuOpen = false;
-          renderAll();
-        };
-      }
+      if (clearSnipsBtn) clearSnipsBtn.onclick = () => { manualSnips = []; if (selectedBlockKey?.startsWith('snip::')) selectedBlockKey = null; menuOpen = false; renderAll(); };
 
       dockWrapEl.querySelector('#mGenre').onchange = async (e) => {
         settings.genre = e.target.value;
@@ -1658,27 +1698,115 @@
           renderAll();
         };
       });
-      dockWrapEl.querySelector('#mHide').onclick = () => {
-        hideOverlays = !hideOverlays;
-        renderAll();
-      };
+      dockWrapEl.querySelector('#mHide').onclick = () => { hideOverlays = !hideOverlays; renderAll(); };
       dockWrapEl.querySelector('#mDeactivate').onclick = () => deactivate();
     }
   }
 
-  /* ================= Hộp thoại Dịch Hàng Loạt ================= */
-  let batchFrom = 1;
-  let batchTo = 20;
-  let batchSkipCached = true;
-  let batchConcurrency = 2;
+  /* ================= Modal Sổ Từ Vựng Đã Lưu (Xem bất kỳ lúc nào ngay trên web) ================= */
+  let vocabQuery = '';
+  function renderVocabModal() {
+    if (!modalEl) return;
+    syncDrawCanvasState();
+    if (activeModal !== 'vocab') { modalEl.innerHTML = ''; return; }
+
+    const q = vocabQuery.trim().toLowerCase();
+    const list = q
+      ? vocabListCache.filter((v) =>
+          [v.word, v.reading, v.meaning, v.note, v.contextOriginal, v.contextTranslated].join(' ').toLowerCase().includes(q)
+        )
+      : vocabListCache;
+
+    const cardsHtml =
+      list.length === 0
+        ? `<div style="text-align:center;color:#71717a;padding:32px 10px;">
+             ${vocabListCache.length === 0 ? 'Chưa có từ nào được lưu. Hãy tô đen từ hay trên thẻ dịch (hoặc bấm ⭐ trên thẻ) để lưu!' : 'Không tìm thấy từ nào khớp từ khóa.'}
+           </div>`
+        : list
+            .map(
+              (v) => `
+              <div class="ma-box" data-vid="${escapeHtml(v.id)}">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                  <div>
+                    <div style="font-size:15px;font-weight:700;color:#fde68a;">${escapeHtml(v.word)}</div>
+                    ${v.reading ? `<div style="font-size:11.5px;color:#7dd3fc;">${escapeHtml(v.reading)}</div>` : ''}
+                  </div>
+                  <div style="display:flex;gap:4px;flex-shrink:0;">
+                    <button class="ma-btn v-speak" style="padding:3px 7px;" title="Phát âm">🔊</button>
+                    <button class="ma-btn v-dict" style="padding:3px 7px;" title="Tra từ điển">🔍</button>
+                    <button class="ma-btn v-copy" style="padding:3px 7px;" title="Copy">📋</button>
+                    <button class="ma-btn danger v-del" style="padding:3px 7px;" title="Xóa">✕</button>
+                  </div>
+                </div>
+                ${v.meaning ? `<div style="color:#f4f4f5;font-size:13px;">${escapeHtml(v.meaning)}</div>` : ''}
+                ${v.note ? `<div style="color:#6ee7b7;font-size:11.5px;">💡 ${escapeHtml(v.note)}</div>` : ''}
+                ${
+                  v.contextOriginal && v.contextOriginal !== v.word
+                    ? `<div style="font-size:11.5px;color:#a1a1aa;background:#09090b;border-left:2px solid #38bdf8;padding:5px 8px;border-radius:4px;">
+                         <div>${escapeHtml(v.contextOriginal)}</div>
+                         ${v.contextTranslated ? `<div style="color:#d4d4d8;margin-top:2px;">→ ${escapeHtml(v.contextTranslated)}</div>` : ''}
+                       </div>`
+                    : ''
+                }
+              </div>`
+            )
+            .join('');
+
+    modalEl.innerHTML = `
+      <div class="ma-modal-bg" id="vBg">
+        <div class="ma-modal">
+          <div class="ma-mhead">
+            <b style="font-size:14px;color:#fbbf24;">⭐ Sổ Từ Vựng &amp; Câu Hay Đã Lưu (${vocabListCache.length})</b>
+            <button class="ma-btn" id="vClose">✕</button>
+          </div>
+          <div style="padding:10px 16px;background:#0f0f13;border-bottom:1px solid #27272a;display:flex;gap:8px;">
+            <input type="text" id="vSearch" class="ma-input" value="${escapeHtml(vocabQuery)}" placeholder="🔍 Tìm từ gốc, phiên âm hoặc nghĩa tiếng Việt..." />
+          </div>
+          <div class="ma-mbody">${cardsHtml}</div>
+          <div class="ma-mfoot">
+            <span style="font-size:11px;color:#71717a;">Mẹo: Tô đen bất kỳ từ nào trên thẻ dịch để hiện nút ⭐ Lưu nhanh</span>
+            <button class="ma-btn" id="vDone">Đóng</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const close = () => { activeModal = 'none'; renderVocabModal(); };
+    modalEl.querySelector('#vBg').onclick = (e) => { if (e.target.id === 'vBg') close(); };
+    modalEl.querySelector('#vClose').onclick = modalEl.querySelector('#vDone').onclick = close;
+    const sInput = modalEl.querySelector('#vSearch');
+    sInput.oninput = (e) => { vocabQuery = e.target.value; renderVocabModal(); };
+
+    modalEl.querySelectorAll('[data-vid]').forEach((box) => {
+      const id = box.getAttribute('data-vid');
+      const item = vocabListCache.find((x) => x.id === id);
+      if (!item) return;
+      box.querySelector('.v-speak').onclick = () => speakText(item.word);
+      box.querySelector('.v-dict').onclick = () => openDictionary(item.word);
+      box.querySelector('.v-copy').onclick = (e) => {
+        void navigator.clipboard?.writeText(item.word);
+        e.currentTarget.textContent = '✓';
+        setTimeout(() => (e.currentTarget.textContent = '📋'), 1000);
+      };
+      box.querySelector('.v-del').onclick = async () => {
+        const res = await sendBg({ type: 'DELETE_VOCAB_ITEM', id });
+        if (res?.ok) {
+          vocabListCache = res.vocab || [];
+          vocabCount = vocabListCache.length;
+          renderDock();
+          renderVocabModal();
+        }
+      };
+    });
+  }
+
+  /* ================= Modal Dịch Hàng Loạt ================= */
+  let batchFrom = 1, batchTo = 20, batchSkipCached = true, batchConcurrency = 2;
 
   function renderBatchModal(initDefaults = true) {
     if (!modalEl) return;
     syncDrawCanvasState();
-    if (!batchModalOpen) {
-      modalEl.innerHTML = '';
-      return;
-    }
+    if (activeModal !== 'batch') { modalEl.innerHTML = ''; return; }
 
     const total = orderedImages.length;
     const curIdx = getCurrentViewportImageIndex();
@@ -1766,13 +1894,11 @@
     `;
 
     const close = () => {
-      batchModalOpen = false;
+      activeModal = 'none';
       renderBatchModal(false);
     };
 
-    modalEl.querySelector('#batchBg').onclick = (ev) => {
-      if (ev.target.id === 'batchBg') close();
-    };
+    modalEl.querySelector('#batchBg').onclick = (ev) => { if (ev.target.id === 'batchBg') close(); };
     modalEl.querySelector('#batchClose').onclick = close;
     modalEl.querySelector('#batchCancel').onclick = close;
 
@@ -1817,7 +1943,7 @@
     };
   }
 
-  /* ================= Cửa sổ Quét Ngữ Cảnh ================= */
+  /* ================= Modal Quét Ngữ Cảnh ================= */
   async function runContextScan(fromIdx, toIdx) {
     if (contextScanning) return;
     const slice = orderedImages.slice(fromIdx, toIdx + 1);
@@ -1864,10 +1990,7 @@
   function renderContextModal(statusNote = '') {
     if (!modalEl) return;
     syncDrawCanvasState();
-    if (!contextModalOpen) {
-      modalEl.innerHTML = '';
-      return;
-    }
+    if (activeModal !== 'context') { modalEl.innerHTML = ''; return; }
 
     const total = orderedImages.length;
     const badgeHtml = storyContext
@@ -1987,16 +2110,13 @@
       </div>
     `;
 
-    modalEl.querySelector('#ctxBackdrop').onclick = (e) => {
-      if (e.target.id === 'ctxBackdrop') {
-        contextModalOpen = false;
-        renderContextModal();
-      }
-    };
-    modalEl.querySelector('#ctxClose').onclick = modalEl.querySelector('#ctxDone').onclick = () => {
-      contextModalOpen = false;
+    const close = () => {
+      activeModal = 'none';
       renderContextModal();
     };
+
+    modalEl.querySelector('#ctxBackdrop').onclick = (e) => { if (e.target.id === 'ctxBackdrop') close(); };
+    modalEl.querySelector('#ctxClose').onclick = modalEl.querySelector('#ctxDone').onclick = close;
 
     modalEl.querySelectorAll('.ma-mtab').forEach((t) => {
       t.onclick = () => {
@@ -2115,6 +2235,7 @@
       settings = initRes.settings || {};
       genres = initRes.genres || [];
       presets = initRes.presets || [];
+      vocabCount = initRes.vocabCount || 0;
     }
 
     isActive = true;
@@ -2138,9 +2259,10 @@
     drawingSession = null;
     clearDrawCanvas();
     batchStop = true;
-    contextModalOpen = false;
-    batchModalOpen = false;
+    activeModal = 'none';
     selectedBlockKey = null;
+    selectionPopup = null;
+    renderSelectionPopup();
     if (domObs) domObs.disconnect();
     if (autoScrollObs) autoScrollObs.disconnect();
     window.removeEventListener('resize', scheduleReposition);
@@ -2162,6 +2284,10 @@
       menuOpen = false;
       changed = true;
     }
+    if (selectionPopup) {
+      selectionPopup = null;
+      renderSelectionPopup();
+    }
     if (changed) renderAll();
   });
 
@@ -2174,9 +2300,15 @@
       if (drawingSession) {
         drawingSession = null;
         clearDrawCanvas();
-      } else if (selectedBlockKey || menuOpen) {
+      } else if (activeModal !== 'none') {
+        activeModal = 'none';
+        if (modalEl) modalEl.innerHTML = '';
+        syncDrawCanvasState();
+      } else if (selectedBlockKey || menuOpen || selectionPopup) {
         selectedBlockKey = null;
         menuOpen = false;
+        selectionPopup = null;
+        renderSelectionPopup();
         renderAll();
       }
     }
