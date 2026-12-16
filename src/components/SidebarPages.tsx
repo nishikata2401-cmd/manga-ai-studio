@@ -8,8 +8,9 @@ interface SidebarPagesProps {
   onSelectPage: (index: number) => void;
 }
 
-const ITEM_HEIGHT = 138;
-const OVERSCAN = 4;
+// Giữ nguyên bề rộng w-48, tăng gấp đôi chiều dài thumbnail (138 -> 276)
+const ITEM_HEIGHT = 276;
+const OVERSCAN = 3;
 
 const PageThumbItem: React.FC<{
   page: MangaPage;
@@ -31,36 +32,55 @@ const PageThumbItem: React.FC<{
     };
   }, [page]);
 
+  const shortFileName = page.name.split('/').pop() || page.name;
+
   return (
     <button
       onClick={onClick}
-      className={`w-full h-[130px] p-2 rounded-lg border text-left transition flex flex-col items-center gap-1.5 ${
+      className={`w-full h-[264px] p-2 rounded-lg border text-left transition flex flex-col items-center gap-1.5 ${
         isActive
-          ? 'bg-indigo-600/20 border-indigo-500 ring-1 ring-indigo-500'
+          ? 'bg-sky-600/20 border-sky-500 ring-1 ring-sky-500'
           : 'bg-zinc-900/70 border-zinc-800 hover:border-zinc-600'
       }`}
     >
       <div className="relative w-full flex-1 bg-zinc-950 rounded overflow-hidden flex items-center justify-center">
         {thumb ? (
-          <img src={thumb} alt={page.name} className="max-h-full max-w-full object-contain" loading="lazy" />
+          <img
+            src={thumb}
+            alt={shortFileName}
+            className="h-full w-full object-contain"
+            loading="lazy"
+          />
         ) : (
-          <FileImage className="w-5 h-5 text-zinc-700 animate-pulse" />
+          <FileImage className="w-6 h-6 text-zinc-700 animate-pulse" />
         )}
-        <span className="absolute top-1 left-1 px-1.5 py-0.5 text-[10px] font-bold bg-black/75 rounded text-zinc-200">
+
+        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[10px] font-bold bg-black/80 rounded text-zinc-100">
           #{page.index + 1}
         </span>
-        <span className="absolute top-1 right-1">
+
+        <span
+          className="absolute top-1.5 right-1.5"
+          title={page.status === 'error' ? page.errorMessage || 'Lỗi dịch trang này' : undefined}
+        >
           {page.status === 'processing' && <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />}
           {page.status === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-400 fill-zinc-950" />}
           {page.status === 'error' && <AlertCircle className="w-4 h-4 text-rose-500 fill-zinc-950" />}
         </span>
+
+        {page.chapterName && page.chapterName !== 'Mặc định' && page.chapterName !== 'Ảnh rời' && (
+          <span className="absolute bottom-1 left-1 right-1 px-1.5 py-0.5 text-[9px] truncate bg-black/75 rounded text-sky-300 text-center">
+            {page.chapterName}
+          </span>
+        )}
       </div>
-      <div className="w-full flex items-center justify-between text-[11px] text-zinc-400 px-0.5">
-        <span className="truncate max-w-[95px]" title={page.name}>
-          {page.name}
+
+      <div className="w-full flex items-center justify-between text-[11px] text-zinc-400 px-0.5 shrink-0">
+        <span className="truncate max-w-[105px]" title={page.name}>
+          {shortFileName}
         </span>
         {page.blocks.length > 0 && (
-          <span className="text-[10px] px-1 rounded bg-emerald-500/20 text-emerald-300 font-medium">
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-medium">
             {page.blocks.length} ô
           </span>
         )}
@@ -85,14 +105,13 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
     return () => ro.disconnect();
   }, []);
 
-  // Tự cuộn tới trang đang chọn nếu nó nằm ngoài vùng nhìn thấy
   useEffect(() => {
     const el = containerRef.current;
     if (!el || pages.length === 0) return;
     const targetTop = activeIndex * ITEM_HEIGHT;
     const targetBottom = targetTop + ITEM_HEIGHT;
     if (targetTop < el.scrollTop || targetBottom > el.scrollTop + el.clientHeight) {
-      el.scrollTo({ top: Math.max(0, targetTop - el.clientHeight / 3), behavior: 'smooth' });
+      el.scrollTo({ top: Math.max(0, targetTop - el.clientHeight / 4), behavior: 'smooth' });
     }
   }, [activeIndex, pages.length]);
 
@@ -132,7 +151,7 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
               value={jumpInput}
               onChange={(e) => setJumpInput(e.target.value)}
               placeholder={`Đến trang 1-${pages.length}`}
-              className="w-full px-2 py-1 text-xs bg-zinc-950 border border-zinc-700 rounded focus:outline-none focus:border-indigo-500"
+              className="w-full px-2 py-1 text-xs bg-zinc-950 border border-zinc-700 rounded focus:outline-none focus:border-sky-500"
             />
           </form>
         )}
