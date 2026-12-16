@@ -10,6 +10,7 @@ import {
 
 const KEY_SETTINGS = 'mangaai_settings';
 const KEY_AUTO_DOMAINS = 'mangaai_auto_domains';
+const KEY_VOCAB = 'mangaai_vocab_list';
 const PREFIX_IMG = 'img::';
 const PREFIX_CTX = 'ctx::';
 
@@ -96,6 +97,11 @@ async function getAutoDomains() {
   return Array.isArray(res[KEY_AUTO_DOMAINS]) ? res[KEY_AUTO_DOMAINS] : [];
 }
 
+async function getVocabList() {
+  const res = await chrome.storage.local.get(KEY_VOCAB);
+  return Array.isArray(res[KEY_VOCAB]) ? res[KEY_VOCAB] : [];
+}
+
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   let binary = '';
@@ -124,9 +130,7 @@ async function fetchAndCompressImage(imageUrl, pageUrl, maxDim = 1280, quality =
     }
   }
 
-  if (!res.ok) {
-    throw new Error(`Web ảnh từ chối tải (HTTP ${res.status}).`);
-  }
+  if (!res.ok) throw new Error(`Web ảnh từ chối tải (HTTP ${res.status}).`);
 
   const blob = await res.blob();
   if (!blob.size) throw new Error('Ảnh tải về bị rỗng.');
@@ -253,7 +257,7 @@ async function callSingleKey(apiKey, model, parts, options = {}) {
 async function callGeminiWithFailover(settings, parts, options = {}) {
   const keys = getAllApiKeys(settings);
   if (keys.length === 0) {
-    throw new Error('Chưa có Gemini API Key! Hãy bấm vào biểu tượng Extension để dán Key và bấm "+ Thêm".');
+    throw new Error('Chưa có Gemini API Key! Hãy bấm vào biểu tượng Extension để dán Key.');
   }
 
   const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
@@ -410,10 +414,6 @@ Quy tắc:
   return { blocks, switchedNotice };
 }
 
-/**
- * Chụp trực tiếp vùng người dùng vừa kéo khung chữ nhật hoặc vẽ khoanh tự do (Lasso) trên màn hình
- * -> Cắt đúng hình vẽ (che trắng bên ngoài nếu là Lasso) -> OCR & Dịch siêu tốc bằng Gemini!
- */
 async function handleTranslateRegion(msg, sender) {
   const settings = await getSettings();
   const winId = sender?.tab?.windowId ?? null;
@@ -445,7 +445,6 @@ async function handleTranslateRegion(msg, sender) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, outW, outH);
 
-  // Nếu là chế độ vẽ khoanh tự do (Lasso): cắt đúng theo đường nét người dùng vẽ để không dính chữ xung quanh!
   if (msg.mode === 'lasso' && Array.isArray(msg.points) && msg.points.length >= 3) {
     ctx.save();
     ctx.beginPath();
@@ -477,14 +476,14 @@ Hãy đọc CHÍNH XÁC toàn bộ đoạn văn bản nằm trong ảnh cắt nh
 ${ctxBlock}
 Trả về DUY NHẤT 1 JSON object:
 {
-  "originalText": "Văn bản gốc OCR đầy đủ (nối thành câu tự nhiên, không chèn furigana thừa)",
+  "originalText": "Văn bản gốc OCR đầy đủ",
   "translatedText": "Bản dịch sang ${settings.targetLang}",
   ${studyFields}
 }
 Quy tắc:
 1. Phong cách: ${settings.translationStyle}
 2. TUYỆT ĐỐI KHÔNG dùng dấu ** hay __ trong câu trả lời.
-3. Nếu hoàn toàn không thấy chữ nào trong vùng chọn, đặt "originalText": "" và "translatedText": "(Không tìm thấy chữ trong vùng đã chọn)".`;
+3. Nếu không thấy chữ nào, đặt "originalText": "" và "translatedText": "(Không tìm thấy chữ trong vùng đã chọn)".`;
 
   const { text: raw, switchedNotice } = await callGeminiWithFailover(
     settings,
@@ -502,6 +501,42 @@ Quy tắc:
         parsed.translatedText || parsed.t || '(Không tìm thấy chữ trong vùng đã chọn)'
       ),
       notes: stripMarkdownArtifacts(parsed.notes || parsed.n || ''),
+    },
+  };
+}
+
+/** Dùng AI giải nghĩa & đọc phiên âm riêng cho 1 từ/cụm từ người dùng vừa tô đen */
+async function handleExplainWordInContext(msg) {
+  const settings = await getSettings();
+  const word = String(msg.word || '').trim();
+  if (!word) throw new Error('Chưa có từ cần giải nghĩa.');
+
+  const prompt = `Bạn là từ điển ngoại ngữ (Nhật / Anh / Trung / Hàn → ${settings.targetLang}).
+Từ / cụm từ người học vừa tô đen: "${word}"
+${msg.contextOriginal ? `Câu gốc chứa từ đó: "${msg.contextOriginal}"` : ''}
+${msg.contextTranslated ? `Bản dịch câu đó: "${msg.contextTranslated}"` : ''}
+
+Trả về DUY NHẤT 1 JSON object:
+{
+  "reading": "Cách đọc Hiragana / IPA / Pinyin ngắn gọn (để trống nếu không cần)",
+  "meaning": "Nghĩa tiếng Việt chính xác, ngắn gọn nhất của từ/cụm từ trên trong ngữ cảnh này",
+  "note": "Loại từ hoặc cách dùng ngắn gọn 1 dòng (để trống nếu không cần)"
+}
+TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown!`;
+
+  const { text: raw, switchedNotice } = await callGeminiWithFailover(
+    settings,
+    [{ text: prompt }],
+    { temperature: 0.15, fastMode: true, maxOutputTokens: 512 }
+  );
+
+  const parsed = parseJsonSafely(raw, false);
+  return {
+    switchedNotice,
+    explanation: {
+      reading: stripMarkdownArtifacts(parsed.reading || ''),
+      meaning: stripMarkdownArtifacts(parsed.meaning || ''),
+      note: stripMarkdownArtifacts(parsed.note || ''),
     },
   };
 }
@@ -610,8 +645,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
       case 'GET_INIT_DATA': {
-        const [settings, autoDomains] = await Promise.all([getSettings(), getAutoDomains()]);
-        return { settings, autoDomains, genres: MANGA_GENRES, presets: JP_RELATIONSHIP_PRESETS };
+        const [settings, autoDomains, vocab] = await Promise.all([
+          getSettings(),
+          getAutoDomains(),
+          getVocabList(),
+        ]);
+        return {
+          settings,
+          autoDomains,
+          vocabCount: vocab.length,
+          genres: MANGA_GENRES,
+          presets: JP_RELATIONSHIP_PRESETS,
+        };
       }
 
       case 'SAVE_SETTINGS': {
@@ -633,6 +678,50 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await chrome.storage.local.set({ [KEY_AUTO_DOMAINS]: next });
         return { autoDomains: next, enabled: !exists };
       }
+
+      /* ===== Sổ Từ Vựng Đã Lưu ===== */
+      case 'GET_VOCAB_LIST': {
+        const vocab = await getVocabList();
+        return { vocab };
+      }
+
+      case 'SAVE_VOCAB_ITEM': {
+        const item = msg.item;
+        if (!item?.word?.trim()) throw new Error('Từ cần lưu không được để trống.');
+        const list = await getVocabList();
+        const entry = {
+          id: item.id || `v-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          word: item.word.trim(),
+          reading: (item.reading || '').trim(),
+          meaning: (item.meaning || '').trim(),
+          note: (item.note || '').trim(),
+          contextOriginal: (item.contextOriginal || '').trim(),
+          contextTranslated: (item.contextTranslated || '').trim(),
+          sourceTitle: (item.sourceTitle || '').trim(),
+          sourceUrl: (item.sourceUrl || '').trim(),
+          savedAt: Date.now(),
+        };
+        // Tránh trùng lặp cùng 1 từ/câu: cập nhật lên đầu danh sách
+        const filtered = list.filter((x) => x.id !== entry.id && x.word !== entry.word);
+        const next = [entry, ...filtered];
+        await chrome.storage.local.set({ [KEY_VOCAB]: next });
+        return { vocab: next, savedItem: entry };
+      }
+
+      case 'DELETE_VOCAB_ITEM': {
+        const list = await getVocabList();
+        const next = list.filter((x) => x.id !== msg.id);
+        await chrome.storage.local.set({ [KEY_VOCAB]: next });
+        return { vocab: next };
+      }
+
+      case 'CLEAR_VOCAB_LIST': {
+        await chrome.storage.local.set({ [KEY_VOCAB]: [] });
+        return { vocab: [] };
+      }
+
+      case 'EXPLAIN_WORD_IN_CONTEXT':
+        return await handleExplainWordInContext(msg);
 
       case 'GET_PAGE_CACHE': {
         const keys = (msg.cacheKeys || []).map((k) => `${PREFIX_IMG}${k}`);
@@ -706,14 +795,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (k.startsWith(PREFIX_IMG)) imgCount++;
           if (k.startsWith(PREFIX_CTX)) ctxCount++;
         }
-        return { imgCount, ctxCount };
+        const vocabCount = Array.isArray(all[KEY_VOCAB]) ? all[KEY_VOCAB].length : 0;
+        return { imgCount, ctxCount, vocabCount };
       }
 
       case 'EXPORT_ALL_CACHE': {
         const all = await chrome.storage.local.get(null);
         const exported = {};
         for (const [k, v] of Object.entries(all)) {
-          if (k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX)) exported[k] = v;
+          if (k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX) || k === KEY_VOCAB) {
+            exported[k] = v;
+          }
         }
         return { data: exported };
       }
