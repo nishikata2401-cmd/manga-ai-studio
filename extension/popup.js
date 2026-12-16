@@ -31,7 +31,7 @@ async function sendToActiveTab(msg) {
       await chrome.scripting.executeScript({ target: { tabId: currentTab.id }, files: ['content.js'] });
       setTimeout(() => chrome.tabs.sendMessage(currentTab.id, msg).catch(() => {}), 250);
     } catch {
-      // ignore chrome:// pages
+      // Trang hệ thống chrome:// không cho tiêm script
     }
   }
 }
@@ -180,24 +180,13 @@ async function init() {
   renderModelChips(PRESET_MODELS);
   await refreshStats();
 
-  $('btnToggleHud').onclick = async () => {
-    await sendToActiveTab({ type: 'TOGGLE_HUD' });
-    window.close();
-  };
-
-  $('chkAutoDomain').onchange = async () => {
-    if (!currentHost) return;
-    const res = await sendBg({ type: 'TOGGLE_AUTO_DOMAIN', hostname: currentHost });
-    if (res?.enabled) await sendToActiveTab({ type: 'ACTIVATE_HUD' });
-  };
-
-  $('btnAddKeys').onclick = () => {
+  const flushNewKeysInput = () => {
     const raw = $('inpNewKeys').value || '';
     const parsed = raw
       .split(/[\n,\s]+/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 10);
-    if (parsed.length === 0) return;
+    if (parsed.length === 0) return false;
 
     const existing = Array.isArray(currentSettings.geminiApiKeys) ? currentSettings.geminiApiKeys : [];
     const merged = Array.from(new Set([...existing, ...parsed]));
@@ -208,6 +197,23 @@ async function init() {
       true
     );
     renderKeys();
+    return true;
+  };
+
+  $('btnAddKeys').onclick = flushNewKeysInput;
+  $('inpNewKeys').onblur = flushNewKeysInput;
+
+  $('btnToggleHud').onclick = async () => {
+    flushNewKeysInput();
+    await sendToActiveTab({ type: 'TOGGLE_HUD' });
+    window.close();
+  };
+
+  $('chkAutoDomain').onchange = async () => {
+    flushNewKeysInput();
+    if (!currentHost) return;
+    const res = await sendBg({ type: 'TOGGLE_AUTO_DOMAIN', hostname: currentHost });
+    if (res?.enabled) await sendToActiveTab({ type: 'ACTIVATE_HUD' });
   };
 
   $('inpModel').oninput = (e) => savePatch({ geminiModel: e.target.value.trim() });
@@ -240,10 +246,11 @@ async function init() {
   };
 
   $('btnFetchModels').onclick = async () => {
+    flushNewKeysInput();
     const keys = Array.isArray(currentSettings.geminiApiKeys) ? currentSettings.geminiApiKeys : [];
     if (keys.length === 0) {
       $('modelMsg').className = 'msg err';
-      $('modelMsg').textContent = 'Hãy thêm ít nhất 1 API Key trước!';
+      $('modelMsg').textContent = 'Hãy dán ít nhất 1 API Key trước!';
       return;
     }
     $('modelMsg').className = 'msg';
