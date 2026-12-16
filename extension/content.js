@@ -68,6 +68,8 @@
   }
 
   function getImageCacheKey(img, fallbackIdx) {
+    const customKey = img.getAttribute('data-mangaai-key');
+    if (customKey) return customKey;
     const src = resolveBestImageUrl(img).split('#')[0];
     return !src || src.startsWith('data:') || src.startsWith('blob:')
       ? `${location.origin}${location.pathname}::img_${fallbackIdx}`
