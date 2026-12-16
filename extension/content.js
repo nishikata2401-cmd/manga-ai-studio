@@ -3,9 +3,11 @@
   window.__MANGAAI_EXT_INSTALLED__ = true;
 
   const CARD_GAP = 14;
+  const LOGO_URL = chrome.runtime.getURL('icon.png');
 
   let isActive = false;
   let hideOverlays = false;
+  let menuOpen = false;
   let settings = {};
   let genres = [];
   let presets = [];
@@ -24,16 +26,21 @@
   let contextTab = 'overview';
   let contextScanning = false;
 
+  // Vị trí cục nút nổi (mặc định góc trên bên phải, kéo thả tự do)
+  let dockPos = { x: null, y: 20 };
+  let toastState = { text: '', isError: false };
+  let toastTimer = null;
+
   let hostEl = null;
   let shadow = null;
   let overlayLayer = null;
-  let hudEl = null;
+  let dockWrapEl = null;
   let modalEl = null;
 
   function sendBg(msg) {
     return new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage(msg, (res) => resolve(res || { ok: false, error: 'No response' }));
+        chrome.runtime.sendMessage(msg, (res) => resolve(res || { ok: false, error: 'Không nhận được phản hồi từ Background.' }));
       } catch (err) {
         resolve({ ok: false, error: String(err) });
       }
@@ -56,6 +63,18 @@
     return `rgba(${(num >> 16) & 255}, ${(num >> 8) & 255}, ${num & 255}, ${alpha})`;
   }
 
+  function showToast(text, isError = false, duration = 5000) {
+    toastState = { text, isError };
+    clearTimeout(toastTimer);
+    renderDock();
+    if (duration > 0) {
+      toastTimer = setTimeout(() => {
+        toastState = { text: '', isError: false };
+        renderDock();
+      }, duration);
+    }
+  }
+
   function getSeriesKey() {
     const cleanPath = location.pathname
       .replace(/\/(chapter|chap|ch|episode|ep|page|p)[-_/]?\d+.*$/i, '')
@@ -63,8 +82,22 @@
     return `${location.origin}${cleanPath || location.pathname}`;
   }
 
+  function resolveBestImageUrl(img) {
+    const candidates = [
+      img.currentSrc,
+      img.src,
+      img.getAttribute('data-src'),
+      img.getAttribute('data-original'),
+      img.getAttribute('data-lazy-src'),
+    ];
+    for (const c of candidates) {
+      if (c && !c.startsWith('data:image/gif')) return c;
+    }
+    return img.currentSrc || img.src || '';
+  }
+
   function getImageCacheKey(img, fallbackIdx) {
-    const src = (img.currentSrc || img.src || '').split('#')[0];
+    const src = resolveBestImageUrl(img).split('#')[0];
     if (!src || src.startsWith('data:') || src.startsWith('blob:')) {
       return `${location.origin}${location.pathname}::img_${fallbackIdx}`;
     }
@@ -181,7 +214,7 @@
     return `<rect x="${x - 2}" y="${y - 2}" width="${w + 4}" height="${h + 4}" rx="4" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
   }
 
-  /* ================= Phân bên trái/phải + Thuật toán tách 14px tuyệt đối theo chiều cao thật ================= */
+  /* ================= Phân bên trái/phải + Tách khoảng cách cứng 14px theo chiều cao thật ================= */
   function assignSides(blocks, absX, imgW, imgH) {
     const viewMode = settings.viewMode || 'vi';
     const cardW = viewMode === 'bilingual' ? 265 : 235;
@@ -202,7 +235,6 @@
     const left = items.filter((i) => i.side === 'left');
     const right = items.filter((i) => i.side === 'right');
 
-    // Cân bằng các ô gần giữa trang nếu 1 bên quá nhiều thoại hơn bên kia
     if (left.length - right.length >= 2) {
       const nearMid = left.filter((i) => i.centerXNorm >= 380).sort((a, b) => b.centerXNorm - a.centerXNorm);
       for (const c of nearMid) {
@@ -234,9 +266,6 @@
     });
   }
 
-  /**
-   * Chạy sau khi thẻ đã gắn vào DOM -> đọc offsetHeight thật và tách mọi thẻ cách nhau ít nhất 14px!
-   */
   function layoutMeasuredCardsOnSide(entries, absY, imgH) {
     if (entries.length === 0) return;
 
@@ -273,7 +302,6 @@
         }
       }
 
-      // Lượt khóa bảo vệ cuối từ trên xuống: TUYỆT ĐỐI không bao giờ đè nhau
       for (let i = 1; i < entries.length; i++) {
         const minTop = entries[i - 1].y + entries[i - 1].h + CARD_GAP;
         if (entries[i].y < minTop) entries[i].y = minTop;
@@ -299,16 +327,20 @@
     style.textContent = `
       * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
       .ma-overlay-root { position: absolute; top: 0; left: 0; width: 0; height: 0; overflow: visible; }
+
+      /* Nút trạng thái nhỏ gọn trên ảnh (luôn nằm ngang, không bao giờ bị bóp dọc!) */
       .ma-badge {
         position: absolute; pointer-events: auto; z-index: 30;
+        width: max-content; white-space: nowrap;
         padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
-        border: 1px solid rgba(56,189,248,0.55); background: rgba(15,23,42,0.9); color: #e0f2fe;
+        border: 1px solid rgba(56,189,248,0.5); background: rgba(15,23,42,0.88); color: #e0f2fe;
         cursor: pointer; backdrop-filter: blur(6px); box-shadow: 0 4px 12px rgba(0,0,0,0.45);
         display: inline-flex; align-items: center; gap: 5px;
       }
       .ma-badge:hover { background: #0284c7; color: #fff; }
-      .ma-badge.done { background: rgba(15,23,42,0.75); border-color: rgba(52,211,153,0.45); color: #6ee7b7; padding: 3px 8px; font-size: 10px; }
-      .ma-badge.err { background: rgba(136,19,55,0.92); border-color: #fb7185; color: #ffe4e6; max-width: 280px; }
+      .ma-badge.done { background: rgba(15,23,42,0.72); border-color: rgba(52,211,153,0.45); color: #6ee7b7; padding: 3px 8px; font-size: 10px; }
+      .ma-badge.err { background: rgba(136,19,55,0.95); border-color: #fb7185; color: #ffe4e6; }
+
       .ma-card {
         position: absolute; pointer-events: auto; border-radius: 8px;
         backdrop-filter: blur(10px); border: 1px solid rgba(148,163,184,0.38);
@@ -339,19 +371,87 @@
       .ma-hit { position: absolute; pointer-events: auto; cursor: pointer; z-index: 15; border-radius: 999px; }
       .ma-svg { position: absolute; pointer-events: none; overflow: visible; z-index: 12; }
 
-      .ma-hud {
-        position: fixed; right: 16px; bottom: 16px; z-index: 2147483645;
-        pointer-events: auto; background: rgba(15, 23, 42, 0.94);
-        border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 14px;
-        padding: 7px 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.6);
-        backdrop-filter: blur(12px); color: #f4f4f5;
-        display: flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 95vw;
+      /* Cục nút dịch nổi góc trên phải (kéo thả tự do + dấu ba chấm mở công cụ) */
+      .ma-dock-wrap {
+        position: fixed; z-index: 2147483645; pointer-events: none;
+        display: flex; flex-direction: column; align-items: center; gap: 6px;
+      }
+      .ma-dock {
+        pointer-events: auto;
+        background: rgba(15, 23, 42, 0.94);
+        border: 1px solid rgba(56, 189, 248, 0.55);
+        border-radius: 14px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+        backdrop-filter: blur(12px);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        width: 78px;
+        user-select: none;
+      }
+      .ma-dock-main {
+        border: none; background: transparent; color: #f8fafc;
+        padding: 8px 6px 6px; cursor: grab;
+        display: flex; flex-direction: column; align-items: center; gap: 4px;
+        font-size: 11.5px; font-weight: 700; transition: background 0.15s;
+      }
+      .ma-dock-main:hover { background: rgba(56, 189, 248, 0.16); }
+      .ma-dock-main:active { cursor: grabbing; }
+      .ma-dock-main.stopping { background: rgba(225, 29, 72, 0.85); color: #fff; }
+      .ma-dock-logo {
+        width: 34px; height: 34px; border-radius: 9px; object-fit: contain;
+        background: rgba(255,255,255,0.08); pointer-events: none;
+      }
+      .ma-dock-dots {
+        border: none; border-top: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(2, 6, 23, 0.45); color: #94a3b8;
+        height: 24px; cursor: pointer; font-size: 14px; letter-spacing: 2px;
+        display: flex; align-items: center; justify-content: center;
+        transition: background 0.15s, color 0.15s;
+      }
+      .ma-dock-dots:hover, .ma-dock-dots.open { background: #0284c7; color: #fff; }
+
+      /* Menu thanh công cụ mở ra khi bấm dấu ba chấm */
+      .ma-menu {
+        position: absolute; top: 0; pointer-events: auto;
+        width: 245px;
+        background: rgba(15, 23, 42, 0.96);
+        border: 1px solid rgba(56, 189, 248, 0.45);
+        border-radius: 14px;
+        padding: 10px;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+        backdrop-filter: blur(14px);
+        color: #f4f4f5;
+        display: flex; flex-direction: column; gap: 8px;
         font-size: 12px;
       }
+      .ma-menu.left { right: 86px; }
+      .ma-menu.right { left: 86px; }
+
+      .ma-toast {
+        position: absolute; top: 0; pointer-events: auto;
+        width: 280px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        font-size: 11.5px; line-height: 1.4;
+        background: rgba(15, 23, 42, 0.96);
+        border: 1px solid rgba(56, 189, 248, 0.5);
+        color: #e0f2fe;
+        box-shadow: 0 10px 26px rgba(0,0,0,0.6);
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+      }
+      .ma-toast.err {
+        background: rgba(76, 5, 25, 0.96);
+        border-color: #fb7185;
+        color: #ffe4e6;
+      }
+      .ma-toast.left { right: 86px; }
+      .ma-toast.right { left: 86px; }
+
       .ma-btn {
         border: 1px solid #334155; background: #1e293b; color: #e2e8f0;
-        border-radius: 8px; padding: 5px 9px; font-size: 11.5px; font-weight: 600;
-        cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+        border-radius: 8px; padding: 6px 9px; font-size: 11.5px; font-weight: 600;
+        cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
       }
       .ma-btn:hover { background: #334155; }
       .ma-btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
@@ -360,16 +460,15 @@
       .ma-btn.saved { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.5); color: #6ee7b7; }
       .ma-btn.temp { background: rgba(245,158,11,0.2); border-color: rgba(251,191,36,0.5); color: #fcd34d; }
       .ma-sel {
-        background: #0f172a; color: #fde68a; border: 1px solid #334155;
-        border-radius: 8px; padding: 5px 7px; font-size: 11.5px; font-weight: 600; outline: none;
+        width: 100%; background: #09090b; color: #fde68a; border: 1px solid #334155;
+        border-radius: 8px; padding: 6px 8px; font-size: 11.5px; font-weight: 600; outline: none;
       }
       .ma-pill-group { display: flex; background: #09090b; border: 1px solid #334155; border-radius: 8px; padding: 2px; gap: 2px; }
       .ma-pill {
-        border: none; background: transparent; color: #94a3b8; border-radius: 6px;
-        padding: 3px 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+        flex: 1; border: none; background: transparent; color: #94a3b8; border-radius: 6px;
+        padding: 4px 5px; font-size: 11px; font-weight: 600; cursor: pointer;
       }
       .ma-pill.on { background: #0284c7; color: #fff; }
-      .ma-status { font-size: 11px; color: #7dd3fc; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
       .ma-modal-bg {
         position: fixed; inset: 0; z-index: 2147483647; pointer-events: auto;
@@ -412,8 +511,8 @@
     overlayLayer.className = 'ma-overlay-root';
     shadow.appendChild(overlayLayer);
 
-    hudEl = document.createElement('div');
-    shadow.appendChild(hudEl);
+    dockWrapEl = document.createElement('div');
+    shadow.appendChild(dockWrapEl);
 
     modalEl = document.createElement('div');
     shadow.appendChild(modalEl);
@@ -505,13 +604,7 @@
   }
 
   /* ================= Dịch ảnh & Dịch hàng loạt ================= */
-  let hudStatusText = '';
-  function setHudStatus(txt) {
-    hudStatusText = txt;
-    renderHud();
-  }
-
-  async function translateSingleImage(img, statusCallback) {
+  async function translateSingleImage(img, silentToast = false) {
     const rec = imgRecords.get(img);
     if (!rec || rec.status === 'processing') return;
 
@@ -525,11 +618,14 @@
     const prevContextLines = (prevRec?.blocks || []).map((b) => `${b.originalText} -> ${b.translatedText}`);
 
     const localDataUrl = tryLocalCompress(img, 1280, 0.8);
+    const bestUrl = resolveBestImageUrl(img);
+
     const res = await sendBg({
       type: 'TRANSLATE_IMAGE',
       cacheKey: rec.key,
+      pageUrl: location.href,
       imageDataUrl: localDataUrl,
-      imageUrl: localDataUrl ? null : img.currentSrc || img.src,
+      imageUrl: localDataUrl ? null : bestUrl,
       storyContext,
       prevContextLines,
     });
@@ -539,16 +635,37 @@
       rec.status = 'done';
       rec.error = '';
       if (res.switchedNotice) {
-        setHudStatus(res.switchedNotice);
-      } else {
-        statusCallback?.(`Đã dịch ảnh #${idx + 1}: ${rec.blocks.length} ô thoại`);
+        showToast(res.switchedNotice, false, 6000);
+      } else if (!silentToast) {
+        showToast(`✓ Đã dịch trang #${idx + 1} (${rec.blocks.length} ô thoại)`, false, 3000);
       }
     } else {
       rec.status = 'error';
-      rec.error = res?.error || 'Lỗi dịch ảnh.';
-      statusCallback?.(`Lỗi ảnh #${idx + 1}: ${rec.error}`);
+      rec.error = res?.error || 'Lỗi không xác định khi dịch ảnh.';
+      showToast(`Lỗi trang #${idx + 1}: ${rec.error}`, true, 9000);
     }
     renderAll();
+  }
+
+  async function translateCurrentViewportImage() {
+    await scanImagesAndRestoreCache();
+    if (orderedImages.length === 0) {
+      showToast('Không tìm thấy trang truyện (ảnh lớn) nào trên trang web này.', true, 4500);
+      return;
+    }
+    const curIdx = getCurrentViewportImageIndex();
+    let targetImg = orderedImages[curIdx];
+    const rec = imgRecords.get(targetImg);
+
+    // Nếu trang đang xem đã dịch rồi -> tìm trang kế tiếp gần nhất chưa dịch
+    if (rec && rec.status === 'done' && rec.blocks.length > 0) {
+      const nextUntranslated = orderedImages.slice(curIdx + 1).find((im) => {
+        const r = imgRecords.get(im);
+        return r && !(r.status === 'done' && r.blocks.length > 0);
+      });
+      if (nextUntranslated) targetImg = nextUntranslated;
+    }
+    await translateSingleImage(targetImg, false);
   }
 
   async function runBatchTranslateRange(startIdx, endIdx, skipCached, concurrency) {
@@ -565,46 +682,71 @@
     }
 
     if (queue.length === 0) {
-      setHudStatus('Tất cả ảnh trong vùng chọn đều đã có bản dịch lưu sẵn!');
+      showToast('Tất cả ảnh trong vùng chọn đều đã có bản dịch lưu sẵn!', false, 3500);
       return;
     }
 
     batchRunning = true;
     batchStop = false;
-    renderHud();
+    renderDock();
 
     const step = Math.max(1, Math.min(3, concurrency || 2));
     for (let i = 0; i < queue.length; i += step) {
       if (batchStop) {
-        setHudStatus('Đã dừng dịch hàng loạt.');
+        showToast('Đã dừng dịch hàng loạt.', false, 3000);
         break;
       }
       const chunk = queue.slice(i, i + step);
-      setHudStatus(`Đang dịch ${Math.min(queue.length, i + chunk.length)}/${queue.length} ảnh...`);
-      await Promise.allSettled(chunk.map((img) => translateSingleImage(img)));
+      showToast(`⏳ Đang dịch ${Math.min(queue.length, i + chunk.length)}/${queue.length} trang...`, false, 0);
+      await Promise.allSettled(chunk.map((img) => translateSingleImage(img, true)));
     }
 
-    if (!batchStop) setHudStatus(`Hoàn tất dịch ${queue.length} ảnh!`);
+    if (!batchStop) showToast(`✓ Hoàn tất dịch ${queue.length} trang!`, false, 4000);
     batchRunning = false;
-    renderHud();
+    renderDock();
   }
 
-  /* ================= Render Overlay Cards (Đo offsetHeight thật chống chồng 100%) ================= */
-  let dragState = null;
+  /* ================= Render Overlay Cards (Chống chồng tuyệt đối 14px) ================= */
+  let cardDragState = null;
 
   window.addEventListener('pointermove', (e) => {
-    if (!dragState) return;
-    const dx = Math.round(dragState.origDx + (e.clientX - dragState.startX));
-    const dy = Math.round(dragState.origDy + (e.clientY - dragState.startY));
-    dragState.block.customOffset = { dx, dy };
-    renderOverlays();
+    if (cardDragState) {
+      const dx = Math.round(cardDragState.origDx + (e.clientX - cardDragState.startX));
+      const dy = Math.round(cardDragState.origDy + (e.clientY - cardDragState.startY));
+      cardDragState.block.customOffset = { dx, dy };
+      renderOverlays();
+    }
+    if (dockDragState) {
+      const dist = Math.hypot(e.clientX - dockDragState.startX, e.clientY - dockDragState.startY);
+      if (dist > 5) dockDragState.moved = true;
+      if (dockDragState.moved) {
+        const nextX = Math.max(8, Math.min(window.innerWidth - 88, dockDragState.origX + (e.clientX - dockDragState.startX)));
+        const nextY = Math.max(8, Math.min(window.innerHeight - 96, dockDragState.origY + (e.clientY - dockDragState.startY)));
+        dockPos = { x: Math.round(nextX), y: Math.round(nextY) };
+        const wrap = dockWrapEl?.querySelector('.ma-dock-wrap');
+        if (wrap) {
+          wrap.style.left = `${dockPos.x}px`;
+          wrap.style.top = `${dockPos.y}px`;
+        }
+      }
+    }
   });
 
   window.addEventListener('pointerup', () => {
-    if (!dragState) return;
-    const { rec } = dragState;
-    dragState = null;
-    void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+    if (cardDragState) {
+      const { rec } = cardDragState;
+      cardDragState = null;
+      void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+    }
+    if (dockDragState) {
+      const wasMoved = dockDragState.moved;
+      dockDragState = null;
+      if (wasMoved) {
+        ignoreNextDockClick = true;
+        setTimeout(() => (ignoreNextDockClick = false), 80);
+        renderDock(); // cập nhật hướng bung menu trái/phải theo vị trí mới
+      }
+    }
   });
 
   function renderOverlays() {
@@ -624,44 +766,40 @@
       const absX = rect.left + window.scrollX;
       const absY = rect.top + window.scrollY;
 
-      // Nút dịch nhỏ ở góc trên phải mỗi trang ảnh
-      const badge = document.createElement('button');
-      if (rec.status === 'processing') {
-        badge.className = 'ma-badge';
-        badge.textContent = `⏳ Đang dịch #${pageIdx + 1}...`;
-      } else if (rec.status === 'error') {
-        badge.className = 'ma-badge err';
-        badge.textContent = `⚠ Lỗi #${pageIdx + 1} (Thử lại)`;
-        badge.title = rec.error;
-        badge.onclick = (e) => {
-          e.stopPropagation();
-          void translateSingleImage(img, setHudStatus);
-        };
-      } else if (rec.status === 'done' && rec.blocks.length > 0) {
-        badge.className = 'ma-badge done';
-        badge.textContent = `✓ #${pageIdx + 1} (${rec.blocks.length}) ↻`;
-        badge.title = 'Bấm để dịch lại trang này';
-        badge.onclick = (e) => {
-          e.stopPropagation();
-          void translateSingleImage(img, setHudStatus);
-        };
-      } else {
-        badge.className = 'ma-badge';
-        badge.textContent = `✨ Dịch #${pageIdx + 1}`;
-        badge.onclick = (e) => {
-          e.stopPropagation();
-          void translateSingleImage(img, setHudStatus);
-        };
+      // Chỉ hiện nhãn trạng thái nhỏ khi đang dịch, gặp lỗi, hoặc đã dịch xong (dễ bấm dịch lại)
+      if (rec.status === 'processing' || rec.status === 'error' || (rec.status === 'done' && rec.blocks.length > 0)) {
+        const badge = document.createElement('button');
+        if (rec.status === 'processing') {
+          badge.className = 'ma-badge';
+          badge.textContent = `⏳ Đang dịch #${pageIdx + 1}...`;
+        } else if (rec.status === 'error') {
+          badge.className = 'ma-badge err';
+          badge.textContent = `⚠ Lỗi #${pageIdx + 1} — Thử lại`;
+          badge.title = rec.error;
+          badge.onclick = (e) => {
+            e.stopPropagation();
+            showToast(`Chi tiết lỗi #${pageIdx + 1}: ${rec.error}`, true, 9000);
+            void translateSingleImage(img, false);
+          };
+        } else {
+          badge.className = 'ma-badge done';
+          badge.textContent = `✓ #${pageIdx + 1} (${rec.blocks.length}) ↻`;
+          badge.title = 'Bấm để dịch lại trang này';
+          badge.onclick = (e) => {
+            e.stopPropagation();
+            void translateSingleImage(img, false);
+          };
+        }
+        badge.style.left = `${Math.round(absX + 10)}px`;
+        badge.style.top = `${Math.round(absY + 10)}px`;
+        overlayLayer.appendChild(badge);
       }
-      badge.style.left = `${Math.round(absX + rect.width - 115)}px`;
-      badge.style.top = `${Math.round(absY + 8)}px`;
-      overlayLayer.appendChild(badge);
 
       if (hideOverlays || rec.blocks.length === 0) return;
 
       const items = assignSides(rec.blocks, absX, rect.width, rect.height);
 
-      // SVG khung sáng theo đúng hình dạng bóng thoại (CHỈ hiện khi click thẻ hoặc hover chế độ Luyện đọc)
+      // SVG khung sáng bóng thoại (CHỈ hiện khi click thẻ hoặc hover chế độ Luyện đọc)
       const svgPieces = [];
       items.forEach((c) => {
         const bKey = `${rec.key}::${c.block.id}`;
@@ -683,7 +821,7 @@
         overlayLayer.appendChild(svg);
       }
 
-      // Vùng bấm/hover ẩn trên từng bóng thoại gốc
+      // Vùng tương tác ẩn trên từng bóng thoại gốc
       items.forEach((c) => {
         const bKey = `${rec.key}::${c.block.id}`;
         const hit = document.createElement('div');
@@ -712,7 +850,6 @@
         overlayLayer.appendChild(hit);
       });
 
-      // Dựng thẻ dịch vào DOM trước -> sau đó đo offsetHeight thật để tách khoảng cách cứng 14px!
       const leftMeasured = [];
       const rightMeasured = [];
 
@@ -792,7 +929,7 @@
         head.onpointerdown = (e) => {
           if (e.target.closest('.ma-tbtn')) return;
           e.stopPropagation();
-          dragState = {
+          cardDragState = {
             rec,
             block: c.block,
             startX: e.clientX,
@@ -831,96 +968,183 @@
         else rightMeasured.push({ item: c, el: card });
       });
 
-      // Tách mọi thẻ bên trái & bên phải cách nhau CHÍNH XÁC >= 14px theo offsetHeight thật!
       layoutMeasuredCardsOnSide(leftMeasured, absY, rect.height);
       layoutMeasuredCardsOnSide(rightMeasured, absY, rect.height);
     });
   }
 
-  /* ================= Thanh công cụ nổi góc dưới phải ================= */
-  function renderHud() {
-    if (!hudEl) return;
+  /* ================= Cục nút dịch nổi góc trên phải + Dấu ba chấm mở thanh công cụ ================= */
+  let dockDragState = null;
+  let ignoreNextDockClick = false;
+
+  function renderDock() {
+    if (!dockWrapEl) return;
     if (!isActive) {
-      hudEl.innerHTML = '';
+      dockWrapEl.innerHTML = '';
       return;
     }
+
+    if (dockPos.x === null) {
+      dockPos.x = Math.max(12, window.innerWidth - 96);
+    }
+    const clampedX = Math.max(8, Math.min(window.innerWidth - 88, dockPos.x));
+    const clampedY = Math.max(8, Math.min(window.innerHeight - 96, dockPos.y));
+    const popSide = clampedX > window.innerWidth * 0.5 ? 'left' : 'right';
 
     const vm = settings.viewMode || 'vi';
     const genreOpts = genres
       .map(
         (g) =>
           `<option value="${g.id}" ${settings.genre === g.id ? 'selected' : ''}>${escapeHtml(
-            g.shortLabel
+            g.label
           )}</option>`
       )
       .join('');
 
     const ctxCls = storyContext ? (contextSaved ? 'saved' : 'temp') : '';
-    const ctxLabel = storyContext ? (contextSaved ? '📖 Ngữ cảnh ✓' : '📖 Ngữ cảnh (Tạm)') : '📖 Ngữ cảnh';
+    const ctxLabel = storyContext ? (contextSaved ? '📖 Ngữ cảnh ✓' : '📖 Ngữ cảnh (Tạm)') : '📖 Quét ngữ cảnh';
 
-    hudEl.innerHTML = `
-      <div class="ma-hud">
-        ${
-          batchRunning
-            ? `<button class="ma-btn danger" id="hudStop">⏹ Dừng</button>`
-            : `<button class="ma-btn primary" id="hudBatch">✨ Dịch hàng loạt (${orderedImages.length})</button>`
-        }
-        <select class="ma-sel" id="hudGenre" title="Thể loại truyện">${genreOpts}</select>
-        <button class="ma-btn ${ctxCls}" id="hudCtx">${ctxLabel}</button>
+    const menuHtml = menuOpen
+      ? `
+        <div class="ma-menu ${popSide}">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:11px;font-weight:700;color:#38bdf8;">CÔNG CỤ DỊCH (${orderedImages.length} trang)</span>
+            <button class="ma-tbtn" id="mCloseMenu" title="Thu gọn">✕</button>
+          </div>
 
-        <div class="ma-pill-group">
-          <button class="ma-pill ${vm === 'vi' ? 'on' : ''}" data-vm="vi">Việt</button>
-          <button class="ma-pill ${vm === 'bilingual' ? 'on' : ''}" data-vm="bilingual">Song ngữ</button>
-          <button class="ma-pill ${vm === 'hover' ? 'on' : ''}" data-vm="hover">Luyện đọc</button>
+          <button class="ma-btn primary" id="mBatch">⚡ Dịch hàng loạt (+10, 20, 30...)</button>
+          <button class="ma-btn ${ctxCls}" id="mCtx">${ctxLabel}</button>
+
+          <div>
+            <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Thể loại truyện:</div>
+            <select class="ma-sel" id="mGenre">${genreOpts}</select>
+          </div>
+
+          <div>
+            <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Chế độ hiển thị:</div>
+            <div class="ma-pill-group">
+              <button class="ma-pill ${vm === 'vi' ? 'on' : ''}" data-vm="vi">Việt</button>
+              <button class="ma-pill ${vm === 'bilingual' ? 'on' : ''}" data-vm="bilingual">Song ngữ</button>
+              <button class="ma-pill ${vm === 'hover' ? 'on' : ''}" data-vm="hover">Luyện đọc</button>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            <button class="ma-btn" id="mHide">${hideOverlays ? '👁 Hiện thẻ' : '🙈 Ẩn thẻ'}</button>
+            <button class="ma-btn danger" id="mDeactivate">✕ Tắt</button>
+          </div>
         </div>
+      `
+      : '';
 
-        <button class="ma-btn" id="hudHide" title="Ẩn/hiện toàn bộ thẻ dịch">${hideOverlays ? '👁 Hiện' : '🙈 Ẩn'}</button>
-        ${hudStatusText ? `<span class="ma-status" title="${escapeHtml(hudStatusText)}">${escapeHtml(hudStatusText)}</span>` : ''}
-        <button class="ma-btn" id="hudClose" title="Đóng thanh dịch (Alt+M)">✕</button>
+    const toastHtml =
+      !menuOpen && toastState.text
+        ? `
+          <div class="ma-toast ${popSide} ${toastState.isError ? 'err' : ''}">
+            <span>${escapeHtml(toastState.text)}</span>
+            <button class="ma-tbtn" id="mToastClose" style="color:inherit;">✕</button>
+          </div>
+        `
+        : '';
+
+    dockWrapEl.innerHTML = `
+      <div class="ma-dock-wrap" style="left:${clampedX}px;top:${clampedY}px;">
+        <div class="ma-dock">
+          <button class="ma-dock-main ${batchRunning ? 'stopping' : ''}" id="dockMainBtn" title="Bấm để dịch trang hiện tại · Giữ kéo để di chuyển tự do">
+            <img src="${LOGO_URL}" class="ma-dock-logo" id="dockLogoImg" alt="" />
+            <span>${batchRunning ? '⏹ Dừng' : 'Dịch'}</span>
+          </button>
+          <button class="ma-dock-dots ${menuOpen ? 'open' : ''}" id="dockDotsBtn" title="Mở thêm thanh công cụ">•••</button>
+        </div>
+        ${menuHtml}
+        ${toastHtml}
       </div>
     `;
 
-    const stopBtn = hudEl.querySelector('#hudStop');
-    if (stopBtn) stopBtn.onclick = () => { batchStop = true; };
-
-    const batchBtn = hudEl.querySelector('#hudBatch');
-    if (batchBtn) {
-      batchBtn.onclick = async () => {
-        await scanImagesAndRestoreCache();
-        contextModalOpen = false;
-        batchModalOpen = true;
-        renderBatchModal();
+    const logoImg = dockWrapEl.querySelector('#dockLogoImg');
+    if (logoImg) {
+      logoImg.onerror = () => {
+        logoImg.style.display = 'none';
       };
     }
 
-    hudEl.querySelector('#hudGenre').onchange = async (e) => {
-      settings.genre = e.target.value;
-      await sendBg({ type: 'SAVE_SETTINGS', settings: { genre: settings.genre } });
+    const mainBtn = dockWrapEl.querySelector('#dockMainBtn');
+    mainBtn.onpointerdown = (e) => {
+      e.stopPropagation();
+      dockDragState = {
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: clampedX,
+        origY: clampedY,
+        moved: false,
+      };
     };
 
-    hudEl.querySelector('#hudCtx').onclick = () => {
-      batchModalOpen = false;
-      contextModalOpen = true;
-      renderContextModal();
+    mainBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (ignoreNextDockClick) return;
+      if (batchRunning) {
+        batchStop = true;
+      } else {
+        void translateCurrentViewportImage();
+      }
     };
 
-    hudEl.querySelectorAll('.ma-pill').forEach((p) => {
-      p.onclick = async () => {
-        settings.viewMode = p.getAttribute('data-vm');
-        await sendBg({ type: 'SAVE_SETTINGS', settings: { viewMode: settings.viewMode } });
+    dockWrapEl.querySelector('#dockDotsBtn').onclick = (e) => {
+      e.stopPropagation();
+      menuOpen = !menuOpen;
+      renderDock();
+    };
+
+    const toastClose = dockWrapEl.querySelector('#mToastClose');
+    if (toastClose) {
+      toastClose.onclick = (e) => {
+        e.stopPropagation();
+        toastState = { text: '', isError: false };
+        renderDock();
+      };
+    }
+
+    if (menuOpen) {
+      dockWrapEl.querySelector('#mCloseMenu').onclick = () => {
+        menuOpen = false;
+        renderDock();
+      };
+      dockWrapEl.querySelector('#mBatch').onclick = async () => {
+        menuOpen = false;
+        await scanImagesAndRestoreCache();
+        contextModalOpen = false;
+        batchModalOpen = true;
+        renderDock();
+        renderBatchModal(true);
+      };
+      dockWrapEl.querySelector('#mCtx').onclick = () => {
+        menuOpen = false;
+        batchModalOpen = false;
+        contextModalOpen = true;
+        renderDock();
+        renderContextModal();
+      };
+      dockWrapEl.querySelector('#mGenre').onchange = async (e) => {
+        settings.genre = e.target.value;
+        await sendBg({ type: 'SAVE_SETTINGS', settings: { genre: settings.genre } });
+      };
+      dockWrapEl.querySelectorAll('.ma-pill').forEach((p) => {
+        p.onclick = async () => {
+          settings.viewMode = p.getAttribute('data-vm');
+          await sendBg({ type: 'SAVE_SETTINGS', settings: { viewMode: settings.viewMode } });
+          renderAll();
+        };
+      });
+      dockWrapEl.querySelector('#mHide').onclick = () => {
+        hideOverlays = !hideOverlays;
         renderAll();
       };
-    });
-
-    hudEl.querySelector('#hudHide').onclick = () => {
-      hideOverlays = !hideOverlays;
-      renderAll();
-    };
-
-    hudEl.querySelector('#hudClose').onclick = () => deactivate();
+      dockWrapEl.querySelector('#mDeactivate').onclick = () => deactivate();
+    }
   }
 
-  /* ================= Hộp thoại Dịch Hàng Loạt (+10, +20, +30, +50, Từ trang->trang, Hết trang web) ================= */
+  /* ================= Hộp thoại Dịch Hàng Loạt ================= */
   let batchFrom = 1;
   let batchTo = 20;
   let batchSkipCached = true;
@@ -997,7 +1221,7 @@
 
             <div style="display:flex;align-items:center;justify-content:space-between;">
               <span style="font-size:11.5px;color:#a1a1aa;">Tốc độ song song:</span>
-              <div class="ma-pill-group">
+              <div class="ma-pill-group" style="width:210px;">
                 ${[1, 2, 3]
                   .map(
                     (c) =>
@@ -1085,7 +1309,7 @@
       for (let i = 0; i < slice.length; i += BATCH) {
         const batchImgs = slice.slice(i, i + BATCH).map((img) => {
           const local = tryLocalCompress(img, 768, 0.65);
-          return { imageDataUrl: local, imageUrl: local ? null : img.currentSrc || img.src };
+          return { imageDataUrl: local, imageUrl: local ? null : resolveBestImageUrl(img) };
         });
 
         renderContextModal(
@@ -1093,11 +1317,12 @@
         );
         const res = await sendBg({
           type: 'SCAN_CONTEXT_BATCH',
+          pageUrl: location.href,
           images: batchImgs,
           existingContext: running,
         });
         if (!res?.ok) throw new Error(res?.error || 'Lỗi quét ngữ cảnh');
-        if (res.switchedNotice) setHudStatus(res.switchedNotice);
+        if (res.switchedNotice) showToast(res.switchedNotice, false, 6000);
         running = res.context;
       }
 
@@ -1105,7 +1330,7 @@
       contextSaved = false;
       contextTab = 'overview';
       contextScanning = false;
-      renderHud();
+      renderDock();
       renderContextModal('✓ Quét xong! (Đang lưu tạm — bấm "Lưu vĩnh viễn" nếu muốn giữ lại)');
     } catch (err) {
       contextScanning = false;
@@ -1324,7 +1549,7 @@
       saveBtn.onclick = async () => {
         await sendBg({ type: 'SAVE_CONTEXT_CACHE', contextKey: getSeriesKey(), context: storyContext });
         contextSaved = true;
-        renderHud();
+        renderDock();
         renderContextModal('✓ Đã lưu vĩnh viễn ngữ cảnh cho bộ truyện này!');
       };
     }
@@ -1335,7 +1560,7 @@
         await sendBg({ type: 'DELETE_CONTEXT_CACHE', contextKey: getSeriesKey() });
         storyContext = null;
         contextSaved = false;
-        renderHud();
+        renderDock();
         renderContextModal();
       };
     }
@@ -1343,7 +1568,7 @@
 
   function renderAll() {
     renderOverlays();
-    renderHud();
+    renderDock();
   }
 
   let rafId = null;
@@ -1383,6 +1608,7 @@
 
   function deactivate() {
     isActive = false;
+    menuOpen = false;
     batchStop = true;
     contextModalOpen = false;
     batchModalOpen = false;
@@ -1396,11 +1622,19 @@
   }
 
   document.addEventListener('click', (e) => {
-    if (!isActive || !selectedBlockKey) return;
+    if (!isActive) return;
     const path = e.composedPath ? e.composedPath() : [];
     if (hostEl && path.includes(hostEl)) return;
-    selectedBlockKey = null;
-    renderOverlays();
+    let changed = false;
+    if (selectedBlockKey) {
+      selectedBlockKey = null;
+      changed = true;
+    }
+    if (menuOpen) {
+      menuOpen = false;
+      changed = true;
+    }
+    if (changed) renderAll();
   });
 
   document.addEventListener('keydown', (e) => {
@@ -1408,9 +1642,12 @@
       e.preventDefault();
       if (isActive) deactivate();
       else void activate();
-    } else if (e.key === 'Escape' && selectedBlockKey) {
-      selectedBlockKey = null;
-      renderOverlays();
+    } else if (e.key === 'Escape') {
+      if (selectedBlockKey || menuOpen) {
+        selectedBlockKey = null;
+        menuOpen = false;
+        renderAll();
+      }
     }
   });
 
