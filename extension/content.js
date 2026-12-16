@@ -8,6 +8,9 @@
   let isActive = false;
   let hideOverlays = false;
   let menuOpen = false;
+  // Chế độ OCR thủ công dùng liên tục: 'none' | 'rect' (kéo hình chữ nhật) | 'lasso' (vẽ vùng tự do)
+  let selectTool = 'none';
+
   let settings = {};
   let genres = [];
   let presets = [];
@@ -16,6 +19,9 @@
 
   const imgRecords = new Map();
   let orderedImages = [];
+  // Danh sách các đoạn thoại OCR thủ công (ghim theo tọa độ tài liệu, cuộn mượt theo trang web)
+  let manualSnips = []; // { id, mode, absRect, absPoints, status, originalText, reading, translatedText, notes, error, expanded, customOffset }
+
   let selectedBlockKey = null;
   let hoveredBlockKey = null;
 
@@ -26,13 +32,13 @@
   let contextTab = 'overview';
   let contextScanning = false;
 
-  // Vị trí cục nút nổi (mặc định góc trên bên phải, kéo thả tự do)
   let dockPos = { x: null, y: 20 };
   let toastState = { text: '', isError: false };
   let toastTimer = null;
 
   let hostEl = null;
   let shadow = null;
+  let drawCanvasEl = null;
   let overlayLayer = null;
   let dockWrapEl = null;
   let modalEl = null;
@@ -40,7 +46,9 @@
   function sendBg(msg) {
     return new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage(msg, (res) => resolve(res || { ok: false, error: 'Không nhận được phản hồi từ Background.' }));
+        chrome.runtime.sendMessage(msg, (res) =>
+          resolve(res || { ok: false, error: 'Không nhận được phản hồi từ Background.' })
+        );
       } catch (err) {
         resolve({ ok: false, error: String(err) });
       }
@@ -214,7 +222,7 @@
     return `<rect x="${x - 2}" y="${y - 2}" width="${w + 4}" height="${h + 4}" rx="4" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${style}" />`;
   }
 
-  /* ================= Phân bên trái/phải + Tách khoảng cách cứng 14px theo chiều cao thật ================= */
+  /* ================= Phân bên trái/phải + Tách khoảng cách cứng 14px ================= */
   function assignSides(blocks, absX, imgW, imgH) {
     const viewMode = settings.viewMode || 'vi';
     const cardW = viewMode === 'bilingual' ? 265 : 235;
@@ -276,7 +284,6 @@
     });
 
     entries.sort((a, b) => a.idealY - b.idealY);
-
     const needed = entries.reduce((sum, e) => sum + e.h, 0) + (entries.length - 1) * CARD_GAP;
 
     if (needed >= imgH) {
@@ -326,9 +333,16 @@
     const style = document.createElement('style');
     style.textContent = `
       * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-      .ma-overlay-root { position: absolute; top: 0; left: 0; width: 0; height: 0; overflow: visible; }
+      .ma-overlay-root { position: absolute; top: 0; left: 0; width: 0; height: 0; overflow: visible; z-index: 2147483642; }
 
-      /* Nút trạng thái nhỏ gọn trên ảnh (luôn nằm ngang, không bao giờ bị bóp dọc!) */
+      /* Lớp Canvas trong suốt để kéo hình chữ nhật / vẽ khoanh vùng liên tục */
+      .ma-draw-canvas {
+        position: fixed; inset: 0; width: 100vw; height: 100vh;
+        z-index: 2147483635; pointer-events: none; display: none;
+        cursor: crosshair; touch-action: none;
+      }
+      .ma-draw-canvas.active { display: block; pointer-events: auto; }
+
       .ma-badge {
         position: absolute; pointer-events: auto; z-index: 30;
         width: max-content; white-space: nowrap;
@@ -371,7 +385,7 @@
       .ma-hit { position: absolute; pointer-events: auto; cursor: pointer; z-index: 15; border-radius: 999px; }
       .ma-svg { position: absolute; pointer-events: none; overflow: visible; z-index: 12; }
 
-      /* Cục nút dịch nổi góc trên phải (kéo thả tự do + dấu ba chấm mở công cụ) */
+      /* Cục nút dịch nổi góc trên phải */
       .ma-dock-wrap {
         position: fixed; z-index: 2147483645; pointer-events: none;
         display: flex; flex-direction: column; align-items: center; gap: 6px;
@@ -411,10 +425,18 @@
       }
       .ma-dock-dots:hover, .ma-dock-dots.open { background: #0284c7; color: #fff; }
 
-      /* Menu thanh công cụ mở ra khi bấm dấu ba chấm */
+      .ma-tool-pill {
+        pointer-events: auto; cursor: pointer;
+        font-size: 10px; font-weight: 700; white-space: nowrap;
+        padding: 3px 8px; border-radius: 999px;
+        background: rgba(2, 132, 199, 0.95); color: #fff;
+        border: 1px solid #7dd3fc; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+      }
+      .ma-tool-pill.lasso { background: rgba(147, 51, 234, 0.95); border-color: #d8b4fe; }
+
       .ma-menu {
         position: absolute; top: 0; pointer-events: auto;
-        width: 245px;
+        width: 262px;
         background: rgba(15, 23, 42, 0.96);
         border: 1px solid rgba(56, 189, 248, 0.45);
         border-radius: 14px;
@@ -456,6 +478,7 @@
       .ma-btn:hover { background: #334155; }
       .ma-btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
       .ma-btn.primary:hover { background: #0369a1; }
+      .ma-btn.purple { background: #7e22ce; border-color: #c084fc; color: #fff; }
       .ma-btn.danger { background: #be123c; border-color: #fb7185; color: #fff; }
       .ma-btn.saved { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.5); color: #6ee7b7; }
       .ma-btn.temp { background: rgba(245,158,11,0.2); border-color: rgba(251,191,36,0.5); color: #fcd34d; }
@@ -507,6 +530,11 @@
     `;
     shadow.appendChild(style);
 
+    drawCanvasEl = document.createElement('canvas');
+    drawCanvasEl.className = 'ma-draw-canvas';
+    shadow.appendChild(drawCanvasEl);
+    bindDrawCanvasEvents();
+
     overlayLayer = document.createElement('div');
     overlayLayer.className = 'ma-overlay-root';
     shadow.appendChild(overlayLayer);
@@ -518,6 +546,253 @@
     shadow.appendChild(modalEl);
 
     document.documentElement.appendChild(hostEl);
+  }
+
+  /* ================= Công cụ Kéo khung chữ nhật & Vẽ khoanh vùng OCR thủ công ================= */
+  let drawingSession = null;
+
+  function syncDrawCanvasState() {
+    if (!drawCanvasEl) return;
+    const enabled = isActive && selectTool !== 'none' && !contextModalOpen && !batchModalOpen;
+    drawCanvasEl.className = `ma-draw-canvas ${enabled ? 'active' : ''}`;
+    if (enabled) {
+      drawCanvasEl.width = window.innerWidth;
+      drawCanvasEl.height = window.innerHeight;
+    }
+  }
+
+  function clearDrawCanvas() {
+    if (!drawCanvasEl) return;
+    const ctx = drawCanvasEl.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, drawCanvasEl.width, drawCanvasEl.height);
+  }
+
+  function paintDrawingPreview() {
+    if (!drawCanvasEl || !drawingSession) return;
+    const ctx = drawCanvasEl.getContext('2d');
+    ctx.clearRect(0, 0, drawCanvasEl.width, drawCanvasEl.height);
+
+    const color = drawingSession.mode === 'lasso' ? '#c084fc' : '#38bdf8';
+    const fill = drawingSession.mode === 'lasso' ? 'rgba(192, 132, 252, 0.16)' : 'rgba(56, 189, 248, 0.16)';
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = fill;
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([6, 4]);
+
+    if (drawingSession.mode === 'rect') {
+      const x = Math.min(drawingSession.startX, drawingSession.curX);
+      const y = Math.min(drawingSession.startY, drawingSession.curY);
+      const w = Math.abs(drawingSession.curX - drawingSession.startX);
+      const h = Math.abs(drawingSession.curY - drawingSession.startY);
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+    } else if (drawingSession.points.length >= 2) {
+      ctx.beginPath();
+      drawingSession.points.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  async function finalizeRegionOCR(mode, cropRect, viewportPoints) {
+    // Ẩn tạm nét vẽ để ảnh chụp màn hình sạch 100% không dính đường nét đứt
+    clearDrawCanvas();
+    if (drawCanvasEl) drawCanvasEl.style.visibility = 'hidden';
+
+    // Đợi 2 frame cho trình duyệt vẽ sạch màn hình trước khi chụp
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    const snipId = `snip-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+    const absRect = {
+      x: Math.round(cropRect.x + scrollX),
+      y: Math.round(cropRect.y + scrollY),
+      w: Math.round(cropRect.w),
+      h: Math.round(cropRect.h),
+    };
+    const absPoints = (viewportPoints || []).map((p) => ({
+      x: Math.round(p.x + scrollX),
+      y: Math.round(p.y + scrollY),
+    }));
+
+    // Chụp ngay trước khi thêm thẻ loading để không bị dính thẻ loading vào ảnh chụp!
+    const reqPromise = sendBg({
+      type: 'TRANSLATE_REGION',
+      mode,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      cropRect,
+      points: viewportPoints,
+      storyContext,
+    });
+
+    // Chờ 80ms để captureVisibleTab chụp xong rồi hiện thẻ loading + mở lại canvas vẽ
+    setTimeout(() => {
+      if (drawCanvasEl) drawCanvasEl.style.visibility = 'visible';
+      const snip = {
+        id: snipId,
+        mode,
+        absRect,
+        absPoints,
+        status: 'loading',
+        originalText: '',
+        reading: '',
+        translatedText: '⏳ Đang OCR & dịch vùng bạn chọn...',
+        notes: '',
+        error: '',
+        expanded: false,
+        customOffset: null,
+      };
+      manualSnips.push(snip);
+      selectedBlockKey = `snip::${snipId}`;
+      renderOverlays();
+    }, 90);
+
+    const res = await reqPromise;
+    if (drawCanvasEl) drawCanvasEl.style.visibility = 'visible';
+
+    let snip = manualSnips.find((s) => s.id === snipId);
+    if (!snip) {
+      snip = {
+        id: snipId,
+        mode,
+        absRect,
+        absPoints,
+        status: 'loading',
+        originalText: '',
+        reading: '',
+        translatedText: '',
+        notes: '',
+        error: '',
+        expanded: false,
+        customOffset: null,
+      };
+      manualSnips.push(snip);
+    }
+
+    if (res?.ok && res.result) {
+      snip.status = 'done';
+      snip.originalText = res.result.originalText || '';
+      snip.reading = res.result.reading || '';
+      snip.translatedText = res.result.translatedText || '';
+      snip.notes = res.result.notes || '';
+      if (res.switchedNotice) showToast(res.switchedNotice, false, 6000);
+    } else {
+      snip.status = 'error';
+      snip.error = res?.error || 'Lỗi OCR vùng chọn.';
+      snip.translatedText = `⚠ ${snip.error}`;
+      showToast(`Lỗi OCR vùng chọn: ${snip.error}`, true, 7000);
+    }
+    renderOverlays();
+  }
+
+  function bindDrawCanvasEvents() {
+    drawCanvasEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || selectTool === 'none') return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      // Đóng menu ba chấm nếu đang mở
+      if (menuOpen) {
+        menuOpen = false;
+        renderDock();
+      }
+
+      drawCanvasEl.width = window.innerWidth;
+      drawCanvasEl.height = window.innerHeight;
+      drawCanvasEl.setPointerCapture(e.pointerId);
+
+      drawingSession = {
+        mode: selectTool,
+        startX: e.clientX,
+        startY: e.clientY,
+        curX: e.clientX,
+        curY: e.clientY,
+        points: [{ x: e.clientX, y: e.clientY }],
+      };
+    });
+
+    drawCanvasEl.addEventListener('pointermove', (e) => {
+      if (!drawingSession) return;
+      e.preventDefault();
+      drawingSession.curX = e.clientX;
+      drawingSession.curY = e.clientY;
+      if (drawingSession.mode === 'lasso') {
+        const last = drawingSession.points[drawingSession.points.length - 1];
+        if (Math.hypot(e.clientX - last.x, e.clientY - last.y) >= 4) {
+          drawingSession.points.push({ x: e.clientX, y: e.clientY });
+        }
+      }
+      paintDrawingPreview();
+    });
+
+    drawCanvasEl.addEventListener('pointerup', (e) => {
+      if (!drawingSession) return;
+      e.preventDefault();
+      const sess = drawingSession;
+      drawingSession = null;
+
+      try {
+        drawCanvasEl.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+
+      let cropRect;
+      let pts = [];
+
+      if (sess.mode === 'rect') {
+        const x = Math.min(sess.startX, sess.curX);
+        const y = Math.min(sess.startY, sess.curY);
+        const w = Math.abs(sess.curX - sess.startX);
+        const h = Math.abs(sess.curY - sess.startY);
+        if (w < 14 || h < 14) {
+          clearDrawCanvas();
+          // Click nhẹ ra ngoài -> bỏ chọn khung sáng hiện tại
+          if (selectedBlockKey) {
+            selectedBlockKey = null;
+            renderOverlays();
+          }
+          return;
+        }
+        cropRect = { x, y, w, h };
+      } else {
+        pts = sess.points;
+        if (pts.length < 4) {
+          clearDrawCanvas();
+          if (selectedBlockKey) {
+            selectedBlockKey = null;
+            renderOverlays();
+          }
+          return;
+        }
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        pts.forEach((p) => {
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        });
+        const w = maxX - minX;
+        const h = maxY - minY;
+        if (w < 14 || h < 14) {
+          clearDrawCanvas();
+          return;
+        }
+        cropRect = { x: minX, y: minY, w, h };
+      }
+
+      void finalizeRegionOCR(sess.mode, cropRect, pts);
+    });
   }
 
   /* ================= Tìm ảnh manga & Khôi phục cache ================= */
@@ -547,7 +822,7 @@
           const img = entry.target;
           const rec = imgRecords.get(img);
           if (rec && rec.status === 'idle' && rec.blocks.length === 0) {
-            void translateSingleImage(img);
+            void translateSingleImage(img, true);
           }
         });
       },
@@ -650,14 +925,13 @@
   async function translateCurrentViewportImage() {
     await scanImagesAndRestoreCache();
     if (orderedImages.length === 0) {
-      showToast('Không tìm thấy trang truyện (ảnh lớn) nào trên trang web này.', true, 4500);
+      showToast('Không thấy trang truyện tự động. Bạn có thể bấm ••• dùng Kéo khung / Vẽ vùng để OCR bất kỳ chỗ nào!', true, 5500);
       return;
     }
     const curIdx = getCurrentViewportImageIndex();
     let targetImg = orderedImages[curIdx];
     const rec = imgRecords.get(targetImg);
 
-    // Nếu trang đang xem đã dịch rồi -> tìm trang kế tiếp gần nhất chưa dịch
     if (rec && rec.status === 'done' && rec.blocks.length > 0) {
       const nextUntranslated = orderedImages.slice(curIdx + 1).find((im) => {
         const r = imgRecords.get(im);
@@ -706,14 +980,16 @@
     renderDock();
   }
 
-  /* ================= Render Overlay Cards (Chống chồng tuyệt đối 14px) ================= */
+  /* ================= Render Overlay Cards (Trang tự động + Các đoạn OCR thủ công) ================= */
   let cardDragState = null;
+  let dockDragState = null;
+  let ignoreNextDockClick = false;
 
   window.addEventListener('pointermove', (e) => {
     if (cardDragState) {
       const dx = Math.round(cardDragState.origDx + (e.clientX - cardDragState.startX));
       const dy = Math.round(cardDragState.origDy + (e.clientY - cardDragState.startY));
-      cardDragState.block.customOffset = { dx, dy };
+      cardDragState.targetObj.customOffset = { dx, dy };
       renderOverlays();
     }
     if (dockDragState) {
@@ -736,7 +1012,9 @@
     if (cardDragState) {
       const { rec } = cardDragState;
       cardDragState = null;
-      void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+      if (rec) {
+        void sendBg({ type: 'SAVE_IMG_CACHE', cacheKey: rec.key, blocks: rec.blocks });
+      }
     }
     if (dockDragState) {
       const wasMoved = dockDragState.moved;
@@ -744,10 +1022,155 @@
       if (wasMoved) {
         ignoreNextDockClick = true;
         setTimeout(() => (ignoreNextDockClick = false), 80);
-        renderDock(); // cập nhật hướng bung menu trái/phải theo vị trí mới
+        renderDock();
       }
     }
   });
+
+  function renderManualSnips() {
+    if (hideOverlays || manualSnips.length === 0) return;
+
+    const viewMode = settings.viewMode || 'vi';
+    const bc = settings.highlightBorderColor || '#38bdf8';
+    const bw = settings.highlightBorderWidth ?? 2.5;
+    const fill = hexToRgba(settings.highlightFillColor || '#38bdf8', settings.highlightFillOpacity ?? 0.2);
+    const cardW = viewMode === 'bilingual' ? 275 : 245;
+    const docW = document.documentElement.clientWidth;
+
+    manualSnips.forEach((snip, idx) => {
+      const sKey = `snip::${snip.id}`;
+      const isSel = selectedBlockKey === sKey;
+      const r = snip.absRect;
+
+      // Vẽ khung sáng đúng hình đã kéo / đã vẽ khi thẻ OCR thủ công được chọn
+      if (isSel) {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('class', 'ma-svg');
+        svg.setAttribute('width', String(r.w + 16));
+        svg.setAttribute('height', String(r.h + 16));
+        svg.style.left = `${r.x - 8}px`;
+        svg.style.top = `${r.y - 8}px`;
+
+        const glowStyle = `filter:drop-shadow(0 0 8px ${hexToRgba(bc, 0.78)});`;
+        if (snip.mode === 'lasso' && snip.absPoints.length >= 3) {
+          const ptsStr = snip.absPoints.map((p) => `${p.x - (r.x - 8)},${p.y - (r.y - 8)}`).join(' ');
+          svg.innerHTML = `<polygon points="${ptsStr}" fill="${fill}" stroke="${bc}" stroke-width="${bw}" stroke-linejoin="round" style="${glowStyle}" />`;
+        } else {
+          svg.innerHTML = `<rect x="8" y="8" width="${r.w}" height="${r.h}" rx="6" fill="${fill}" stroke="${bc}" stroke-width="${bw}" style="${glowStyle}" />`;
+        }
+        overlayLayer.appendChild(svg);
+      }
+
+      // Đặt thẻ ngay cạnh phải (hoặc cạnh trái nếu sát mép phải màn hình)
+      const preferRight = r.x + r.w + 14 + cardW <= docW - 8;
+      const baseX = preferRight
+        ? r.x + r.w + 14
+        : Math.max(8, r.x - cardW - 14);
+      const baseY = Math.max(8, r.y);
+
+      const dx = snip.customOffset?.dx || 0;
+      const dy = snip.customOffset?.dy || 0;
+
+      const showOrig = viewMode === 'bilingual' || Boolean(snip.expanded);
+      const card = document.createElement('div');
+      card.className = 'ma-card';
+      card.style.left = `${Math.round(baseX + dx)}px`;
+      card.style.top = `${Math.round(baseY + dy)}px`;
+      card.style.width = `${cardW}px`;
+      card.style.zIndex = isSel ? '60' : String(50 + idx);
+      card.style.fontSize = `${settings.cardFontSize || 13}px`;
+      card.style.backgroundColor = `rgba(15, 23, 42, ${settings.cardOpacity ?? 0.94})`;
+      card.style.borderColor = isSel ? bc : 'rgba(192, 132, 252, 0.6)';
+      card.style.boxShadow = isSel
+        ? `0 0 18px ${hexToRgba(bc, 0.45)}`
+        : '0 10px 26px rgba(0,0,0,0.55)';
+
+      const origHtml =
+        showOrig && snip.originalText
+          ? `<div class="ma-orig">${escapeHtml(snip.originalText)}${
+              snip.reading ? `<div class="ma-read">${escapeHtml(snip.reading)}</div>` : ''
+            }</div>`
+          : '';
+
+      const noteHtml =
+        showOrig && snip.notes
+          ? `<div class="ma-note">💡 ${escapeHtml(snip.notes)}</div>`
+          : '';
+
+      card.innerHTML = `
+        <div class="ma-card-head">
+          <span style="color:${snip.mode === 'lasso' ? '#d8b4fe' : '#38bdf8'};font-weight:700;">
+            ⋮⋮ ${snip.mode === 'lasso' ? '✎ Vẽ vùng' : '▭ Khung'} #${idx + 1}
+          </span>
+          <div class="ma-card-tools">
+            ${
+              viewMode !== 'bilingual' && snip.originalText
+                ? `<button class="ma-tbtn ${showOrig ? 'on' : ''}" data-act="toggle" title="Bật/tắt câu gốc">文</button>`
+                : ''
+            }
+            ${
+              snip.originalText
+                ? `<button class="ma-tbtn" data-act="speak" title="Phát âm câu gốc">🔊</button>
+                   <button class="ma-tbtn" data-act="dict" title="Tra từ điển">🔍</button>
+                   <button class="ma-tbtn" data-act="copy" title="Copy câu gốc">📋</button>`
+                : ''
+            }
+            <button class="ma-tbtn" data-act="close" title="Đóng thẻ này" style="color:#fb7185;">✕</button>
+          </div>
+        </div>
+        <div class="ma-card-body">
+          ${origHtml}
+          <div class="ma-trans">${escapeHtml(snip.translatedText)}</div>
+          ${noteHtml}
+        </div>
+      `;
+
+      card.onclick = (e) => {
+        e.stopPropagation();
+        selectedBlockKey = isSel ? null : sKey;
+        renderOverlays();
+      };
+
+      const head = card.querySelector('.ma-card-head');
+      head.onpointerdown = (e) => {
+        if (e.target.closest('.ma-tbtn')) return;
+        e.stopPropagation();
+        cardDragState = {
+          rec: null,
+          targetObj: snip,
+          startX: e.clientX,
+          startY: e.clientY,
+          origDx: snip.customOffset?.dx || 0,
+          origDy: snip.customOffset?.dy || 0,
+        };
+      };
+
+      card.querySelectorAll('.ma-tbtn').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const act = btn.getAttribute('data-act');
+          if (act === 'toggle') {
+            snip.expanded = !snip.expanded;
+            renderOverlays();
+          } else if (act === 'speak') {
+            speakText(snip.originalText);
+          } else if (act === 'dict') {
+            openDictionary(snip.originalText);
+          } else if (act === 'copy') {
+            void navigator.clipboard?.writeText(snip.originalText);
+            btn.textContent = '✓';
+            setTimeout(() => (btn.textContent = '📋'), 1000);
+          } else if (act === 'close') {
+            manualSnips = manualSnips.filter((s) => s.id !== snip.id);
+            if (selectedBlockKey === sKey) selectedBlockKey = null;
+            renderOverlays();
+          }
+        };
+      });
+
+      overlayLayer.appendChild(card);
+    });
+  }
 
   function renderOverlays() {
     if (!overlayLayer) return;
@@ -766,7 +1189,6 @@
       const absX = rect.left + window.scrollX;
       const absY = rect.top + window.scrollY;
 
-      // Chỉ hiện nhãn trạng thái nhỏ khi đang dịch, gặp lỗi, hoặc đã dịch xong (dễ bấm dịch lại)
       if (rec.status === 'processing' || rec.status === 'error' || (rec.status === 'done' && rec.blocks.length > 0)) {
         const badge = document.createElement('button');
         if (rec.status === 'processing') {
@@ -799,7 +1221,6 @@
 
       const items = assignSides(rec.blocks, absX, rect.width, rect.height);
 
-      // SVG khung sáng bóng thoại (CHỈ hiện khi click thẻ hoặc hover chế độ Luyện đọc)
       const svgPieces = [];
       items.forEach((c) => {
         const bKey = `${rec.key}::${c.block.id}`;
@@ -821,34 +1242,36 @@
         overlayLayer.appendChild(svg);
       }
 
-      // Vùng tương tác ẩn trên từng bóng thoại gốc
-      items.forEach((c) => {
-        const bKey = `${rec.key}::${c.block.id}`;
-        const hit = document.createElement('div');
-        hit.className = 'ma-hit';
-        hit.style.left = `${Math.round(absX + c.bx)}px`;
-        hit.style.top = `${Math.round(absY + c.by)}px`;
-        hit.style.width = `${Math.round(c.bw)}px`;
-        hit.style.height = `${Math.round(c.bh)}px`;
-        hit.onmouseenter = () => {
-          if (viewMode === 'hover') {
-            hoveredBlockKey = bKey;
+      // Khi không bật chế độ vẽ vùng chọn thì mới gắn hitbox bấm trực tiếp lên bóng thoại
+      if (selectTool === 'none') {
+        items.forEach((c) => {
+          const bKey = `${rec.key}::${c.block.id}`;
+          const hit = document.createElement('div');
+          hit.className = 'ma-hit';
+          hit.style.left = `${Math.round(absX + c.bx)}px`;
+          hit.style.top = `${Math.round(absY + c.by)}px`;
+          hit.style.width = `${Math.round(c.bw)}px`;
+          hit.style.height = `${Math.round(c.bh)}px`;
+          hit.onmouseenter = () => {
+            if (viewMode === 'hover') {
+              hoveredBlockKey = bKey;
+              renderOverlays();
+            }
+          };
+          hit.onmouseleave = () => {
+            if (viewMode === 'hover' && hoveredBlockKey === bKey) {
+              hoveredBlockKey = null;
+              renderOverlays();
+            }
+          };
+          hit.onclick = (e) => {
+            e.stopPropagation();
+            selectedBlockKey = selectedBlockKey === bKey ? null : bKey;
             renderOverlays();
-          }
-        };
-        hit.onmouseleave = () => {
-          if (viewMode === 'hover' && hoveredBlockKey === bKey) {
-            hoveredBlockKey = null;
-            renderOverlays();
-          }
-        };
-        hit.onclick = (e) => {
-          e.stopPropagation();
-          selectedBlockKey = selectedBlockKey === bKey ? null : bKey;
-          renderOverlays();
-        };
-        overlayLayer.appendChild(hit);
-      });
+          };
+          overlayLayer.appendChild(hit);
+        });
+      }
 
       const leftMeasured = [];
       const rightMeasured = [];
@@ -931,7 +1354,7 @@
           e.stopPropagation();
           cardDragState = {
             rec,
-            block: c.block,
+            targetObj: c.block,
             startX: e.clientX,
             startY: e.clientY,
             origDx: c.block.customOffset?.dx || 0,
@@ -971,16 +1394,17 @@
       layoutMeasuredCardsOnSide(leftMeasured, absY, rect.height);
       layoutMeasuredCardsOnSide(rightMeasured, absY, rect.height);
     });
+
+    // Vẽ thêm các thẻ OCR vùng chọn thủ công (Kéo khung chữ nhật & Vẽ khoanh vùng)
+    renderManualSnips();
   }
 
-  /* ================= Cục nút dịch nổi góc trên phải + Dấu ba chấm mở thanh công cụ ================= */
-  let dockDragState = null;
-  let ignoreNextDockClick = false;
-
+  /* ================= Cục nút nổi góc trên phải + Dấu ba chấm mở thanh công cụ ================= */
   function renderDock() {
     if (!dockWrapEl) return;
     if (!isActive) {
       dockWrapEl.innerHTML = '';
+      syncDrawCanvasState();
       return;
     }
 
@@ -1015,7 +1439,30 @@
           <button class="ma-btn primary" id="mBatch">⚡ Dịch hàng loạt (+10, 20, 30...)</button>
           <button class="ma-btn ${ctxCls}" id="mCtx">${ctxLabel}</button>
 
-          <div>
+          <!-- 2 công cụ OCR vùng chọn thủ công dùng liên tục -->
+          <div style="border-top:1px solid #27272a;padding-top:7px;display:flex;flex-direction:column;gap:5px;">
+            <div style="font-size:10px;color:#94a3b8;font-weight:700;">OCR ĐOẠN THOẠI BẤT KỲ (DÙNG LIÊN TỤC):</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+              <button class="ma-btn ${selectTool === 'rect' ? 'primary' : ''}" id="mToolRect" title="Kéo thả hình chữ nhật quanh thoại bất kỳ để OCR & dịch">
+                ▭ Kéo khung${selectTool === 'rect' ? ' ✓' : ''}
+              </button>
+              <button class="ma-btn ${selectTool === 'lasso' ? 'purple' : ''}" id="mToolLasso" title="Vẽ khoanh tự do quanh câu thoại để OCR chính xác">
+                ✎ Vẽ vùng${selectTool === 'lasso' ? ' ✓' : ''}
+              </button>
+            </div>
+            ${
+              selectTool !== 'none'
+                ? `<button class="ma-btn danger" id="mToolOff" style="padding:4px 8px;font-size:11px;">⏹ Tắt chế độ chọn vùng</button>`
+                : ''
+            }
+            ${
+              manualSnips.length > 0
+                ? `<button class="ma-btn" id="mClearSnips" style="padding:4px 8px;font-size:11px;">🧹 Xóa ${manualSnips.length} thẻ OCR thủ công</button>`
+                : ''
+            }
+          </div>
+
+          <div style="border-top:1px solid #27272a;padding-top:7px;">
             <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Thể loại truyện:</div>
             <select class="ma-sel" id="mGenre">${genreOpts}</select>
           </div>
@@ -1047,6 +1494,13 @@
         `
         : '';
 
+    const toolPillHtml =
+      selectTool !== 'none'
+        ? `<button class="ma-tool-pill ${selectTool === 'lasso' ? 'lasso' : ''}" id="dockToolPill" title="Đang bật chế độ chọn vùng OCR (Bấm vào đây hoặc vào ••• để tắt)">
+            ${selectTool === 'lasso' ? '✎ Vẽ vùng · ✕' : '▭ Kéo khung · ✕'}
+           </button>`
+        : '';
+
     dockWrapEl.innerHTML = `
       <div class="ma-dock-wrap" style="left:${clampedX}px;top:${clampedY}px;">
         <div class="ma-dock">
@@ -1056,10 +1510,13 @@
           </button>
           <button class="ma-dock-dots ${menuOpen ? 'open' : ''}" id="dockDotsBtn" title="Mở thêm thanh công cụ">•••</button>
         </div>
+        ${toolPillHtml}
         ${menuHtml}
         ${toastHtml}
       </div>
     `;
+
+    syncDrawCanvasState();
 
     const logoImg = dockWrapEl.querySelector('#dockLogoImg');
     if (logoImg) {
@@ -1096,6 +1553,18 @@
       renderDock();
     };
 
+    const toolPill = dockWrapEl.querySelector('#dockToolPill');
+    if (toolPill) {
+      toolPill.onclick = (e) => {
+        e.stopPropagation();
+        selectTool = 'none';
+        drawingSession = null;
+        clearDrawCanvas();
+        showToast('Đã tắt chế độ chọn vùng OCR.', false, 2000);
+        renderAll();
+      };
+    }
+
     const toastClose = dockWrapEl.querySelector('#mToastClose');
     if (toastClose) {
       toastClose.onclick = (e) => {
@@ -1125,6 +1594,59 @@
         renderDock();
         renderContextModal();
       };
+
+      dockWrapEl.querySelector('#mToolRect').onclick = () => {
+        selectTool = selectTool === 'rect' ? 'none' : 'rect';
+        menuOpen = false;
+        drawingSession = null;
+        clearDrawCanvas();
+        showToast(
+          selectTool === 'rect'
+            ? '▭ Đã bật Kéo khung chữ nhật! Giữ chuột trái kéo quanh thoại bất kỳ để OCR & dịch (dùng liên tục).'
+            : 'Đã tắt chế độ Kéo khung chữ nhật.',
+          false,
+          4500
+        );
+        renderAll();
+      };
+
+      dockWrapEl.querySelector('#mToolLasso').onclick = () => {
+        selectTool = selectTool === 'lasso' ? 'none' : 'lasso';
+        menuOpen = false;
+        drawingSession = null;
+        clearDrawCanvas();
+        showToast(
+          selectTool === 'lasso'
+            ? '✎ Đã bật Vẽ khoanh vùng tự do! Giữ chuột trái vẽ quanh câu thoại để OCR chính xác (dùng liên tục).'
+            : 'Đã tắt chế độ Vẽ vùng.',
+          false,
+          4500
+        );
+        renderAll();
+      };
+
+      const offBtn = dockWrapEl.querySelector('#mToolOff');
+      if (offBtn) {
+        offBtn.onclick = () => {
+          selectTool = 'none';
+          menuOpen = false;
+          drawingSession = null;
+          clearDrawCanvas();
+          showToast('Đã tắt chế độ chọn vùng OCR.', false, 2000);
+          renderAll();
+        };
+      }
+
+      const clearSnipsBtn = dockWrapEl.querySelector('#mClearSnips');
+      if (clearSnipsBtn) {
+        clearSnipsBtn.onclick = () => {
+          manualSnips = [];
+          if (selectedBlockKey?.startsWith('snip::')) selectedBlockKey = null;
+          menuOpen = false;
+          renderAll();
+        };
+      }
+
       dockWrapEl.querySelector('#mGenre').onchange = async (e) => {
         settings.genre = e.target.value;
         await sendBg({ type: 'SAVE_SETTINGS', settings: { genre: settings.genre } });
@@ -1152,6 +1674,7 @@
 
   function renderBatchModal(initDefaults = true) {
     if (!modalEl) return;
+    syncDrawCanvasState();
     if (!batchModalOpen) {
       modalEl.innerHTML = '';
       return;
@@ -1340,6 +1863,7 @@
 
   function renderContextModal(statusNote = '') {
     if (!modalEl) return;
+    syncDrawCanvasState();
     if (!contextModalOpen) {
       modalEl.innerHTML = '';
       return;
@@ -1576,6 +2100,7 @@
     if (!isActive || rafId) return;
     rafId = requestAnimationFrame(() => {
       rafId = null;
+      syncDrawCanvasState();
       renderOverlays();
     });
   }
@@ -1609,6 +2134,9 @@
   function deactivate() {
     isActive = false;
     menuOpen = false;
+    selectTool = 'none';
+    drawingSession = null;
+    clearDrawCanvas();
     batchStop = true;
     contextModalOpen = false;
     batchModalOpen = false;
@@ -1643,7 +2171,10 @@
       if (isActive) deactivate();
       else void activate();
     } else if (e.key === 'Escape') {
-      if (selectedBlockKey || menuOpen) {
+      if (drawingSession) {
+        drawingSession = null;
+        clearDrawCanvas();
+      } else if (selectedBlockKey || menuOpen) {
         selectedBlockKey = null;
         menuOpen = false;
         renderAll();
