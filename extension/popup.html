@@ -6,7 +6,7 @@
     <style>
       * { box-sizing: border-box; margin: 0; padding: 0; }
       body {
-        width: 390px;
+        width: 410px;
         max-height: 600px;
         overflow-y: auto;
         background: #09090b;
@@ -15,7 +15,7 @@
         font-size: 12px;
       }
       .header {
-        padding: 12px 14px;
+        padding: 11px 14px;
         background: #18181b;
         border-bottom: 1px solid #27272a;
         display: flex;
@@ -30,7 +30,35 @@
         background: #27272a;
         color: #a1a1aa;
       }
+      .tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        background: #121216;
+        border-bottom: 1px solid #27272a;
+      }
+      .tab-btn {
+        border: none;
+        border-bottom: 2px solid transparent;
+        background: transparent;
+        color: #a1a1aa;
+        padding: 9px 10px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        transition: color 0.15s, border-color 0.15s;
+      }
+      .tab-btn.active {
+        color: #38bdf8;
+        border-bottom-color: #38bdf8;
+        background: rgba(56, 189, 248, 0.06);
+      }
+      .tab-btn.vocab.active {
+        color: #fbbf24;
+        border-bottom-color: #fbbf24;
+        background: rgba(251, 191, 36, 0.06);
+      }
       .wrap { padding: 12px 14px; display: flex; flex-direction: column; gap: 11px; }
+      .hidden { display: none !important; }
       .card {
         background: #121216;
         border: 1px solid #27272a;
@@ -52,7 +80,7 @@
         align-items: center;
         justify-content: center;
         gap: 6px;
-        transition: opacity 0.15s, background 0.15s;
+        transition: opacity 0.15s;
       }
       .btn:hover { opacity: 0.92; }
       .btn-primary { background: #0284c7; color: #fff; width: 100%; }
@@ -105,7 +133,7 @@
         cursor: pointer;
       }
       .chip.active { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
-      .key-list { display: flex; flex-direction: column; gap: 5px; max-height: 120px; overflow-y: auto; }
+      .key-list { display: flex; flex-direction: column; gap: 5px; max-height: 115px; overflow-y: auto; }
       .key-item {
         display: flex;
         align-items: center;
@@ -156,6 +184,44 @@
       .msg { font-size: 11px; color: #34d399; min-height: 14px; }
       .msg.err { color: #fb7185; }
       .host-tag { color: #38bdf8; font-weight: 600; }
+
+      /* Danh sách từ vựng đã lưu */
+      .vocab-list { display: flex; flex-direction: column; gap: 8px; max-height: 410px; overflow-y: auto; }
+      .vocab-card {
+        background: #121216;
+        border: 1px solid #27272a;
+        border-radius: 10px;
+        padding: 9px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .vocab-word { font-size: 14px; font-weight: 700; color: #fde68a; word-break: break-word; }
+      .vocab-read { font-size: 11.5px; color: #7dd3fc; }
+      .vocab-mean { font-size: 12.5px; color: #f4f4f5; line-height: 1.4; }
+      .vocab-note { font-size: 11px; color: #6ee7b7; }
+      .vocab-ctx {
+        font-size: 11px;
+        color: #a1a1aa;
+        background: #09090b;
+        border-left: 2px solid #38bdf8;
+        padding: 4px 7px;
+        border-radius: 4px;
+        margin-top: 2px;
+        word-break: break-word;
+      }
+      .vocab-tools { display: flex; align-items: center; gap: 4px; }
+      .vbtn {
+        border: none;
+        background: #27272a;
+        color: #d4d4d8;
+        border-radius: 5px;
+        padding: 3px 6px;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .vbtn:hover { background: #3f3f46; color: #fff; }
+      .vbtn.del:hover { background: #881337; color: #ffe4e6; }
     </style>
   </head>
   <body>
@@ -164,20 +230,24 @@
         <img src="icon.png" alt="logo" style="width:26px;height:26px;border-radius:6px;object-fit:contain;" />
         <h1>MangaAI Translator</h1>
       </div>
-      <span class="badge">Phím tắt: Alt + M</span>
+      <span class="badge">Alt + M</span>
     </div>
 
-    <div class="wrap">
-      <!-- Bật nhanh cho trang web hiện tại -->
+    <div class="tabs">
+      <button id="tabBtnSettings" class="tab-btn active">⚙ Cài đặt</button>
+      <button id="tabBtnVocab" class="tab-btn vocab">⭐ Từ đã lưu (<span id="lblVocabCount">0</span>)</button>
+    </div>
+
+    <!-- TAB 1: CÀI ĐẶT -->
+    <div id="paneSettings" class="wrap">
       <div class="card">
-        <button id="btnToggleHud" class="btn btn-primary">✨ Bật / Hiện thanh dịch trên trang này</button>
+        <button id="btnToggleHud" class="btn btn-primary">✨ Bật / Hiện nút dịch trên trang này</button>
         <label class="check-row">
           <input type="checkbox" id="chkAutoDomain" />
           <span>Tự động bật mỗi khi vào <span id="hostLabel" class="host-tag">trang này</span></span>
         </label>
       </div>
 
-      <!-- Đa API Key tự động đổi khi lỗi -->
       <div class="card">
         <div class="row-between">
           <span class="title">Danh sách API Key (<span id="lblKeyCount">0</span>)</span>
@@ -206,7 +276,6 @@
         <div id="modelMsg" class="msg"></div>
       </div>
 
-      <!-- Thể loại & Quy tắc dịch -->
       <div class="card">
         <div class="title">Thể loại &amp; Xưng hô</div>
         <label class="field">
@@ -227,9 +296,22 @@
         </label>
       </div>
 
-      <!-- Tùy chỉnh Viền sáng & Thẻ dịch -->
       <div class="card">
-        <div class="title">Khung sáng bóng thoại &amp; Thẻ dịch</div>
+        <div class="title">Kích thước Khung dịch &amp; Viền sáng bóng thoại</div>
+        <label class="field">
+          <span>Độ rộng khung dịch mặc định (<b id="lblCardW">420</b>px — có thể kéo góc tùy chỉnh)</span>
+          <input type="range" id="rngCardW" min="260" max="620" step="10" />
+        </label>
+        <div class="grid2">
+          <label class="field">
+            <span>Cỡ chữ thẻ (<b id="lblFontSize">16</b>px)</span>
+            <input type="range" id="rngFontSize" min="11" max="24" step="1" />
+          </label>
+          <label class="field">
+            <span>Độ đậm thẻ (<b id="lblCardOp">93</b>%)</span>
+            <input type="range" id="rngCardOp" min="55" max="100" step="5" />
+          </label>
+        </div>
         <div class="grid2">
           <label class="field">
             <span>Màu viền sáng</span>
@@ -250,19 +332,8 @@
             <input type="range" id="rngFillOp" min="0" max="60" step="2" />
           </label>
         </div>
-        <div class="grid2">
-          <label class="field">
-            <span>Cỡ chữ thẻ (<b id="lblFontSize">13</b>px)</span>
-            <input type="range" id="rngFontSize" min="11" max="20" step="1" />
-          </label>
-          <label class="field">
-            <span>Độ đậm thẻ (<b id="lblCardOp">92</b>%)</span>
-            <input type="range" id="rngCardOp" min="55" max="100" step="5" />
-          </label>
-        </div>
       </div>
 
-      <!-- Bộ nhớ lưu trữ bản dịch -->
       <div class="card">
         <div class="row-between">
           <span class="title">Bộ nhớ đã lưu</span>
@@ -277,6 +348,18 @@
       </div>
 
       <div id="saveMsg" class="msg" style="text-align:center;"></div>
+    </div>
+
+    <!-- TAB 2: SỔ TỪ VỰNG & CÂU ĐÃ LƯU -->
+    <div id="paneVocab" class="wrap hidden">
+      <div class="row">
+        <input type="text" id="inpVocabSearch" placeholder="🔍 Tìm từ gốc, phiên âm hoặc nghĩa tiếng Việt..." />
+      </div>
+      <div class="row">
+        <button id="btnExportVocabCsv" class="btn btn-dark btn-sm" style="flex:1;">⬇ Xuất CSV (Anki / Excel)</button>
+        <button id="btnClearVocab" class="btn btn-danger btn-sm">🗑 Xóa hết từ</button>
+      </div>
+      <div id="vocabList" class="vocab-list"></div>
     </div>
 
     <script src="popup.js"></script>
