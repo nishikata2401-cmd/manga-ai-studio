@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MangaAI CBZ Reader (Extension)</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+      body { height: 100vh; width: 100vw; overflow: hidden; display: flex; flex-direction: column; background: #09090b; color: #f4f4f5; }
+      ::-webkit-scrollbar { width: 7px; height: 7px; }
+      ::-webkit-scrollbar-track { background: #121216; }
+      ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 4px; }
+      ::-webkit-scrollbar-thumb:hover { background: #52525b; }
+
+      /* Header */
+      .topbar {
+        height: 50px; background: #141418; border-bottom: 1px solid #27272a;
+        padding: 0 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        flex-shrink: 0; overflow-x: auto;
+      }
+      .group { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+      .brand { display: flex; align-items: center; gap: 7px; padding-right: 8px; border-right: 1px solid #27272a; font-weight: 700; font-size: 13px; color: #38bdf8; }
+      .brand img { width: 24px; height: 24px; border-radius: 6px; object-fit: contain; }
+
+      .btn {
+        border: 1px solid #334155; background: #1e293b; color: #e2e8f0;
+        border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+        cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+      }
+      .btn:hover:not(:disabled) { background: #334155; }
+      .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+      .btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+      .btn.primary:hover:not(:disabled) { background: #0369a1; }
+      .btn.green { background: rgba(16,185,129,0.2); border-color: rgba(52,211,153,0.5); color: #6ee7b7; }
+      .btn.amber { background: rgba(245,158,11,0.2); border-color: rgba(251,191,36,0.5); color: #fcd34d; }
+      .btn.danger { background: #be123c; border-color: #fb7185; color: #fff; }
+      .sel {
+        background: #09090b; color: #fde68a; border: 1px solid #334155;
+        border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 600; outline: none;
+      }
+      .pill-group { display: flex; background: #09090b; border: 1px solid #334155; border-radius: 8px; padding: 2px; gap: 2px; }
+      .pill { border: none; background: transparent; color: #94a3b8; border-radius: 6px; padding: 4px 8px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+      .pill.on { background: #0284c7; color: #fff; }
+      .pill.on-amber { background: #f59e0b; color: #09090b; }
+      .pill.on-green { background: #10b981; color: #fff; }
+
+      /* Main layout */
+      .main { flex: 1; display: flex; min-height: 0; position: relative; }
+
+      /* Sidebar Trái (Bề rộng giữ nguyên 200px, thumbnail cao gấp đôi 264px + Tab Trang / Chương) */
+      .sidebar {
+        width: 200px; background: #141418; border-right: 1px solid #27272a;
+        display: flex; flex-direction: column; flex-shrink: 0;
+      }
+      .sidebar.hidden { display: none; }
+      .sb-head { padding: 10px; border-bottom: 1px solid #27272a; display: flex; flex-direction: column; gap: 7px; }
+      .sb-stats { display: flex; justify-content: space-between; font-size: 11.5px; color: #d4d4d8; font-weight: 600; }
+      .sb-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: #09090b; padding: 2px; border-radius: 8px; border: 1px solid #27272a; }
+      .sb-tab { border: none; background: transparent; color: #a1a1aa; padding: 5px 4px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer; }
+      .sb-tab.on { background: #0284c7; color: #fff; }
+      .sb-tab.on-ch { background: #f59e0b; color: #09090b; }
+      .jump-form { display: flex; gap: 4px; }
+      .jump-input {
+        flex: 1; min-width: 0; padding: 5px 7px; font-size: 11.5px;
+        background: #09090b; border: 1px solid #3f3f46; border-radius: 6px; color: #f4f4f5; outline: none;
+      }
+      .jump-input:focus { border-color: #38bdf8; }
+      .sb-scroll { flex: 1; overflow-y: auto; padding: 8px; position: relative; }
+
+      .thumb-card {
+        width: 100%; height: 264px; padding: 7px; border-radius: 9px;
+        border: 1px solid #27272a; background: #18181b;
+        display: flex; flex-direction: column; gap: 5px; cursor: pointer; text-align: left;
+      }
+      .thumb-card:hover { border-color: #52525b; }
+      .thumb-card.active { background: rgba(2,132,199,0.18); border-color: #38bdf8; box-shadow: 0 0 0 1px #38bdf8; }
+      .thumb-card.active-ch { background: rgba(245,158,11,0.16); border-color: #fbbf24; box-shadow: 0 0 0 1px #fbbf24; }
+      .thumb-img-box {
+        flex: 1; width: 100%; background: #09090b; border-radius: 6px;
+        position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
+      }
+      .thumb-img-box img { width: 100%; height: 100%; object-fit: contain; }
+      .t-tag { position: absolute; padding: 2px 5px; border-radius: 4px; font-size: 10px; font-weight: 700; background: rgba(0,0,0,0.82); color: #f4f4f5; }
+      .t-tag.tl { top: 5px; left: 5px; }
+      .t-tag.tr { top: 5px; right: 5px; }
+      .t-tag.br { bottom: 5px; right: 5px; color: #6ee7b7; }
+      .t-tag.bl { bottom: 5px; left: 5px; right: 5px; text-align: center; color: #7dd3fc; font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .thumb-meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: #a1a1aa; gap: 4px; }
+      .thumb-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #e4e4e7; }
+
+      /* Reader Viewport */
+      .stage { flex: 1; overflow: auto; position: relative; transition: background-color 0.2s; }
+      .empty-drop {
+        height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 14px; text-align: center; padding: 24px;
+      }
+      .empty-box {
+        border: 2px dashed #3f3f46; border-radius: 20px; padding: 40px 36px; max-width: 480px;
+        background: rgba(24,24,27,0.7); display: flex; flex-direction: column; align-items: center; gap: 12px;
+      }
+      .pages-col { display: flex; flex-direction: column; align-items: center; padding: 22px 24px; min-height: 100%; }
+      .page-slot { display: flex; flex-direction: column; align-items: center; margin-bottom: 30px; position: relative; }
+      .page-bar {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        margin-bottom: 7px; font-size: 11.5px; color: #a1a1aa;
+      }
+      .page-err {
+        margin-bottom: 8px; padding: 8px 11px; border-radius: 8px;
+        background: rgba(136,19,55,0.85); border: 1px solid #fb7185; color: #ffe4e6;
+        font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      }
+      .page-frame { position: relative; background: #18181b; box-shadow: 0 18px 40px rgba(0,0,0,0.55); user-select: none; }
+      .page-frame img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+      .page-svg { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 10; }
+      .page-hit { position: absolute; cursor: pointer; z-index: 15; border-radius: 999px; }
+
+      /* Thẻ dịch nổi */
+      .m-card {
+        position: absolute; border-radius: 10px; backdrop-filter: blur(10px);
+        border: 1px solid rgba(148,163,184,0.4); color: #f8fafc; line-height: 1.48;
+        display: flex; flex-direction: column; user-select: text;
+        transition: box-shadow 0.15s, border-color 0.15s;
+      }
+      .m-card-head {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 5px 9px; border-bottom: 1px solid rgba(148,163,184,0.22);
+        cursor: grab; font-size: 11px; color: #94a3b8; user-select: none;
+      }
+      .m-card-head:active { cursor: grabbing; }
+      .m-tools { display: flex; align-items: center; gap: 3px; }
+      .tbtn { background: transparent; border: none; color: #94a3b8; cursor: pointer; padding: 2px 5px; border-radius: 5px; font-size: 12px; }
+      .tbtn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+      .tbtn.on { color: #fcd34d; }
+      .m-card-body { padding: 9px 12px 14px; display: flex; flex-direction: column; gap: 6px; word-break: break-word; overflow-y: auto; flex: 1; }
+      .m-orig { color: #fde68a; font-weight: 600; border-bottom: 1px solid rgba(148,163,184,0.22); padding-bottom: 5px; }
+      .m-read { color: #7dd3fc; font-size: 0.84em; margin-top: 2px; font-weight: 400; }
+      .m-trans { color: #f8fafc; white-space: pre-wrap; }
+      .m-note { font-size: 0.82em; color: #6ee7b7; background: rgba(6,78,59,0.45); border: 1px solid rgba(16,185,129,0.25); border-radius: 6px; padding: 4px 8px; }
+      .resize-h {
+        position: absolute; right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize; z-index: 5;
+        background: linear-gradient(135deg, transparent 48%, rgba(148,163,184,0.55) 48%, rgba(148,163,184,0.55) 60%, transparent 60%, transparent 72%, rgba(56,189,248,0.85) 72%, rgba(56,189,248,0.85) 86%, transparent 86%);
+        border-bottom-right-radius: 9px;
+      }
+
+      /* Nút nổi tô đen lưu từ */
+      .sel-pop {
+        position: fixed; z-index: 900; display: flex; align-items: center; gap: 5px;
+        padding: 4px; border-radius: 10px; background: rgba(9,9,11,0.96);
+        border: 1px solid rgba(251,191,36,0.65); box-shadow: 0 10px 28px rgba(0,0,0,0.65);
+      }
+
+      /* Footer */
+      .footer {
+        height: 30px; background: #141418; border-top: 1px solid #27272a;
+        padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+        font-size: 11.5px; color: #a1a1aa; flex-shrink: 0;
+      }
+
+      /* Modals */
+      .modal-bg {
+        position: fixed; inset: 0; z-index: 950; background: rgba(0,0,0,0.75); backdrop-filter: blur(4px);
+        display: flex; align-items: center; justify-content: center; padding: 16px;
+      }
+      .modal {
+        width: 100%; max-width: 740px; max-height: 86vh; background: #18181b;
+        border: 1px solid #3f3f46; border-radius: 16px; display: flex; flex-direction: column; overflow: hidden;
+      }
+      .modal.sm { max-width: 470px; }
+      .mhead { padding: 12px 16px; border-bottom: 1px solid #27272a; display: flex; justify-content: space-between; align-items: center; }
+      .mtabs { display: flex; gap: 10px; padding: 0 16px; border-bottom: 1px solid #27272a; background: #121216; }
+      .mtab { border: none; border-bottom: 2px solid transparent; background: transparent; color: #a1a1aa; padding: 9px 4px; font-size: 12px; font-weight: 700; cursor: pointer; }
+      .mtab.on { color: #38bdf8; border-bottom-color: #38bdf8; }
+      .mbody { padding: 14px 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 11px; font-size: 12.5px; }
+      .mfoot { padding: 10px 16px; border-top: 1px solid #27272a; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .inp, .ta { width: 100%; background: #09090b; border: 1px solid #3f3f46; color: #f4f4f5; border-radius: 8px; padding: 7px 9px; font-size: 12px; outline: none; }
+      .box { background: #0f0f13; border: 1px solid #27272a; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+      .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+      .theme-bar {
+        background: #141418; border-bottom: 1px solid #27272a; padding: 6px 14px;
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px;
+      }
+      .theme-bar.hidden { display: none; }
+      .swatch { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.3); display: inline-block; }
+    </style>
+  </head>
+  <body>
+    <input type="file" id="inpFile" multiple accept=".cbz,.zip,image/*" style="display:none;" />
+
+    <header class="topbar">
+      <div class="group">
+        <button id="btnToggleSidebar" class="btn" title="Ẩn/hiện cột trang bên trái">☰</button>
+        <div class="brand">
+          <img src="icon.png" alt="" id="brandLogo" />
+          <span>MangaAI CBZ</span>
+        </div>
+        <button id="btnOpenFile" class="btn primary">📂 Mở CBZ / Ảnh</button>
+        <select id="selGenre" class="sel" title="Thể loại truyện"></select>
+        <button id="btnContext" class="btn" disabled>📖 Ngữ cảnh</button>
+        <button id="btnTranslateCur" class="btn primary" disabled title="Dịch trang hiện tại (Phím T)">✨ Dịch trang</button>
+        <button id="btnBatch" class="btn green" disabled>⚡ Hàng loạt</button>
+        <button id="btnStopBatch" class="btn danger" style="display:none;">⏹ Dừng</button>
+      </div>
+
+      <div class="group">
+        <div class="pill-group">
+          <button class="pill on" data-vm="vi">Việt</button>
+          <button class="pill" data-vm="bilingual">Song ngữ</button>
+          <button class="pill" data-vm="hover">Luyện đọc</button>
+        </div>
+        <button id="btnLayout" class="btn" title="Đổi Cuộn dọc / Từng trang">↕ Dọc</button>
+        <div class="pill-group">
+          <button class="pill" id="btnZoomOut">−</button>
+          <span id="lblZoom" style="padding:4px 6px;font-size:11px;color:#d4d4d8;">100%</span>
+          <button class="pill" id="btnZoomIn">+</button>
+        </div>
+        <button id="btnTheme" class="btn" title="Đổi màu nền">🎨</button>
+        <button id="btnVocab" class="btn amber">⭐ Sổ từ (<span id="lblVocabCount">0</span>)</button>
+      </div>
+    </header>
+
+    <div id="themeBar" class="theme-bar hidden"></div>
+
+    <div class="main">
+      <aside id="sidebar" class="sidebar">
+        <div class="sb-head">
+          <div class="sb-stats">
+            <span id="sbTotal">Trang (0)</span>
+            <span id="sbDone" style="color:#34d399;">Đã dịch: 0</span>
+          </div>
+          <div id="sbTabs" class="sb-tabs" style="display:none;">
+            <button id="tabPages" class="sb-tab on">Trang</button>
+            <button id="tabChapters" class="sb-tab">Chương (0)</button>
+          </div>
+          <form id="jumpForm" class="jump-form" style="display:none;">
+            <input id="inpJump" type="number" min="1" class="jump-input" placeholder="Nhập trang..." />
+            <button type="submit" class="btn primary" style="padding:4px 8px;font-size:11px;">Đi</button>
+          </form>
+        </div>
+        <div id="sbScroll" class="sb-scroll">
+          <div style="text-align:center;color:#71717a;font-size:11.5px;padding:30px 8px;">
+            Mở file .CBZ hoặc ảnh để bắt đầu
+          </div>
+        </div>
+      </aside>
+
+      <main id="stage" class="stage">
+        <div class="empty-drop" id="emptyState">
+          <div class="empty-box">
+            <img src="icon.png" alt="" style="width:76px;height:76px;object-fit:contain;" />
+            <h2 style="font-size:18px;color:#f4f4f5;">Trình Đọc &amp; Dịch CBZ Nội Bộ</h2>
+            <p style="font-size:13px;color:#a1a1aa;line-height:1.5;">
+              Kéo thả file <b>.CBZ / .ZIP</b> (hỗ trợ cả ngàn trang &amp; nhiều thư mục chương) vào đây,
+              hoặc bấm nút bên dưới. Dùng chung Đa API Key, Bản dịch lưu vĩnh viễn và Sổ Từ Vựng với Extension!
+            </p>
+            <button id="btnEmptyOpen" class="btn primary" style="padding:10px 18px;font-size:13px;">
+              📂 Chọn file .CBZ / Ảnh từ máy
+            </button>
+          </div>
+        </div>
+        <div id="pagesCol" class="pages-col" style="display:none;"></div>
+      </main>
+    </div>
+
+    <footer class="footer">
+      <div id="statusMsg" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:65%;">
+        Sẵn sàng. Kéo thả file .CBZ vào cửa sổ hoặc bấm Mở CBZ / Ảnh.
+      </div>
+      <div class="group">
+        <button id="btnPrevPage" class="tbtn" disabled>◀</button>
+        <span id="lblPagePos" style="color:#f4f4f5;font-weight:600;">Trang 0 / 0</span>
+        <button id="btnNextPage" class="tbtn" disabled>▶</button>
+        <span style="color:#71717a;margin-left:8px;">T: Dịch | 1/2/3: Việt / Song ngữ / Luyện đọc</span>
+      </div>
+    </footer>
+
+    <div id="selPopHost"></div>
+    <div id="modalHost"></div>
+
+    <script type="module" src="reader.js"></script>
+  </body>
+</html>
