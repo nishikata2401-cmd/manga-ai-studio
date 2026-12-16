@@ -53,6 +53,7 @@ import { StudyPanel } from './components/StudyPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { ContextModal } from './components/ContextModal';
 import { ExportModal } from './components/ExportModal';
+import { BatchTranslateModal } from './components/BatchTranslateModal';
 
 const SETTINGS_STORAGE_KEY = 'manga_ai_callout_settings_v3';
 
@@ -66,7 +67,6 @@ function loadSavedSettings(): AppSettings {
       if (parsed.geminiModel?.startsWith('gemini-2')) {
         parsed.geminiModel = 'gemini-4-hydrogen';
       }
-      // Tự động chuyển đổi nếu trước đó người dùng chỉ có 1 key đơn
       const keys = getAllApiKeys(parsed);
       parsed.geminiApiKeys = keys;
       parsed.activeApiKeyIndex =
@@ -85,6 +85,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [contextModalOpen, setContextModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
   const [bookInfo, setBookInfo] = useState<{ bookKey: string; bookTitle: string }>({
@@ -224,7 +225,7 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || contextModalOpen || settingsOpen || exportModalOpen) return;
+      if (isTyping(e.target) || contextModalOpen || settingsOpen || exportModalOpen || batchModalOpen) return;
       if (e.code === 'ArrowRight' && pages.length > 0) {
         jumpToPage(Math.min(pages.length - 1, activeIndex + 1));
       } else if (e.code === 'ArrowLeft' && pages.length > 0) {
@@ -256,6 +257,7 @@ export default function App() {
     contextModalOpen,
     settingsOpen,
     exportModalOpen,
+    batchModalOpen,
     jumpToPage,
     translatePage,
   ]);
@@ -326,27 +328,24 @@ export default function App() {
     [isBusy, translatePage]
   );
 
-  const handleBatchTranslate = async () => {
+  const runBatchTranslate = async (
+    startIndex: number,
+    endIndex: number,
+    skipCached: boolean,
+    concurrency: number
+  ) => {
     if (!pages.length || isBusy) return;
     if (!hasApiKeys) {
       setSettingsOpen(true);
       return;
     }
 
-    const input = window.prompt(
-      `Dịch nhanh bao nhiêu trang kể từ trang #${activeIndex + 1}? (Tự bỏ qua trang đã lưu cache)`,
-      String(Math.min(20, pages.length - activeIndex))
-    );
-    const count = parseInt(input || '', 10);
-    if (Number.isNaN(count) || count <= 0) return;
-
-    const endIdx = Math.min(pages.length - 1, activeIndex + count - 1);
     const queue: MangaPage[] = [];
-    for (let i = activeIndex; i <= endIdx; i++) {
+    for (let i = startIndex; i <= endIndex; i++) {
       const p = pagesRef.current[i];
-      if (p && !(p.status === 'done' && p.blocks.length > 0)) {
-        queue.push(p);
-      }
+      if (!p) continue;
+      if (skipCached && p.status === 'done' && p.blocks.length > 0) continue;
+      queue.push(p);
     }
 
     if (queue.length === 0) {
@@ -359,15 +358,15 @@ export default function App() {
     setIsBusy(true);
 
     try {
-      const CONCURRENCY = 2;
-      for (let i = 0; i < queue.length; i += CONCURRENCY) {
+      const step = Math.max(1, Math.min(3, concurrency));
+      for (let i = 0; i < queue.length; i += step) {
         if (batchStopRef.current) {
           setStatusMsg('Đã dừng dịch hàng loạt.');
           break;
         }
-        const chunk = queue.slice(i, i + CONCURRENCY);
+        const chunk = queue.slice(i, i + step);
         setStatusMsg(
-          `Đang dịch song song trang ${chunk.map((p) => `#${p.index + 1}`).join(', ')} (${Math.min(
+          `Đang dịch hàng loạt trang ${chunk.map((p) => `#${p.index + 1}`).join(', ')} (${Math.min(
             queue.length,
             i + chunk.length
           )}/${queue.length})...`
@@ -486,7 +485,6 @@ export default function App() {
 
       {/* Thanh công cụ trên cùng */}
       <header className="py-2 bg-zinc-900 border-b border-zinc-800 px-3 flex items-center justify-between gap-2 shrink-0 overflow-x-auto relative z-30">
-        {/* Trái: Mở truyện + Thể loại + Ngữ cảnh + Dịch */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => setShowSidebar((s) => !s)}
@@ -561,7 +559,13 @@ export default function App() {
 
           {!batchRunning ? (
             <button
-              onClick={handleBatchTranslate}
+              onClick={() => {
+                if (!hasApiKeys) {
+                  setSettingsOpen(true);
+                  return;
+                }
+                setBatchModalOpen(true);
+              }}
               disabled={!activePage || isBusy}
               className="px-2 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 disabled:opacity-40 rounded-lg text-xs font-medium text-emerald-300 flex items-center gap-1"
             >
@@ -648,7 +652,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Phải: Đổi màu nền nhanh, Lưu & Xuất file, Nạp dịch, Bảng học tập, Cài đặt */}
+        {/* Phải */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             onClick={() => setThemeMenuOpen((o) => !o)}
@@ -829,6 +833,14 @@ export default function App() {
         settings={settings}
         onChange={setSettings}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <BatchTranslateModal
+        open={batchModalOpen}
+        pages={pages}
+        currentPageIndex={activeIndex}
+        onStart={(s, e, skip, conc) => void runBatchTranslate(s, e, skip, conc)}
+        onClose={() => setBatchModalOpen(false)}
       />
 
       <ContextModal
