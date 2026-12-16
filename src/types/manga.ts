@@ -1,10 +1,24 @@
+import { MangaGenreId } from '../data/mangaGenres';
+
 export type ViewMode = 'vi' | 'bilingual' | 'hover';
 export type ReadingLayout = 'scroll' | 'single';
+
+/**
+ * Hình dạng bóng thoại gốc để bo viền sáng đúng hình dáng khi bấm vào thẻ dịch:
+ * - oval: Bóng thoại bầu dục / tròn truyền thống
+ * - cloud: Bóng thoại suy nghĩ / gợn mây
+ * - spiky: Bóng thoại hét lớn / gai nhọn
+ * - rect: Hộp dẫn chuyện / khung chữ nhật
+ * - bg: Thoại nằm ngoài nền tranh không có bóng thoại
+ */
+export type BubbleShape = 'oval' | 'cloud' | 'spiky' | 'rect' | 'bg';
 
 export interface TextBlock {
   id: string;
   /** Tọa độ chuẩn hóa [ymin, xmin, ymax, xmax] thang 0..1000 của ô thoại gốc */
   box: [number, number, number, number];
+  /** Hình dạng bóng thoại (mặc định oval nếu dữ liệu cũ chưa có) */
+  shape?: BubbleShape;
   /** Thoại gốc (Nhật / Anh / Trung / Hàn) */
   originalText: string;
   /** Phiên âm hỗ trợ học (Hiragana / Pinyin) */
@@ -21,7 +35,6 @@ export interface MangaPage {
   id: string;
   index: number;
   name: string;
-  /** Tên chương / thư mục gốc nếu mở file CBZ có chia folder */
   chapterName: string;
   width: number;
   height: number;
@@ -44,7 +57,6 @@ export interface RelationshipEntry {
   id: string;
   charA: string;
   charB: string;
-  /** ID ánh xạ từ src/data/jpRelationships.ts */
   presetId: string;
   aSelf: string;
   aCallsB: string;
@@ -67,7 +79,6 @@ export interface StoryContext {
   relationships: RelationshipEntry[];
   progressionSummary: string;
   glossary: GlossaryEntry[];
-  /** Quy tắc dùng từ tùy chỉnh (mặc định luôn cấm mày-tao giữa nam và nữ) */
   customRules: string;
   scannedRangeLabel: string;
   updatedAt: number;
@@ -76,27 +87,49 @@ export interface StoryContext {
 export interface AppSettings {
   geminiApiKey: string;
   geminiModel: string;
+  genre: MangaGenreId;
   sourceLang: string;
   targetLang: string;
   translationStyle: string;
+  /** Khóa cứng cấm dùng mày - tao giữa nam và nữ */
+  strictNoMayTao: boolean;
   includeStudyNotes: boolean;
   autoPrefetchNext: boolean;
   cardFontSize: number;
   cardOpacity: number;
+  /** Tùy chỉnh khung sáng bóng thoại khi bấm chọn */
+  highlightBorderColor: string;
+  highlightBorderWidth: number;
+  highlightFillColor: string;
+  highlightFillOpacity: number;
+  /** Màu nền đọc truyện */
+  readerThemeId: string;
+  customBgColor: string;
+  /** Đường dẫn thư mục lưu mặc định hiển thị */
+  defaultExportRoot: string;
 }
 
 export const DEFAULT_CUSTOM_RULES =
-  'Tuyệt đối KHÔNG dùng "mày" - "tao" giữa nhân vật nam và nhân vật nữ trong mọi hoàn cảnh. Giữ đúng xưng hô theo bảng quan hệ.';
+  'TUYỆT ĐỐI CẤM dùng "mày" - "tao" giữa nhân vật nam và nhân vật nữ trong mọi tình huống (kể cả khi tiếng Nhật dùng 俺/お前/あんた/てめえ thì vẫn dịch là anh-em, tôi-cậu, tôi-cô hoặc tôi-anh).';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
   geminiModel: 'gemini-4-hydrogen',
+  genre: 'general',
   sourceLang: 'Tự động phát hiện (Nhật / Anh / Trung / Hàn)',
   targetLang: 'Tiếng Việt',
   translationStyle:
     'Tự nhiên như truyện tranh xuất bản, giữ đúng tính cách và đại từ xưng hô nhân vật, câu gọn dễ đọc.',
+  strictNoMayTao: true,
   includeStudyNotes: true,
   autoPrefetchNext: false,
   cardFontSize: 13,
   cardOpacity: 0.92,
+  highlightBorderColor: '#38bdf8',
+  highlightBorderWidth: 2.5,
+  highlightFillColor: '#38bdf8',
+  highlightFillOpacity: 0.2,
+  readerThemeId: 'pitch',
+  customBgColor: '#09090b',
+  defaultExportRoot: 'C:\\Users\\Admin\\Downloads\\Manga\\Translated',
 };
