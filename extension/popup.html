@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MangaAI Translator</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        width: 370px;
+        max-height: 600px;
+        overflow-y: auto;
+        background: #09090b;
+        color: #f4f4f5;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        font-size: 12px;
+      }
+      .header {
+        padding: 12px 14px;
+        background: #18181b;
+        border-bottom: 1px solid #27272a;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .header h1 { font-size: 14px; font-weight: 700; color: #38bdf8; }
+      .badge {
+        font-size: 10px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #27272a;
+        color: #a1a1aa;
+      }
+      .wrap { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+      .card {
+        background: #121216;
+        border: 1px solid #27272a;
+        border-radius: 10px;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .title { font-size: 11px; font-weight: 700; text-transform: uppercase; color: #a1a1aa; letter-spacing: 0.4px; }
+      .btn {
+        border: none;
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        transition: opacity 0.15s, background 0.15s;
+      }
+      .btn:hover { opacity: 0.92; }
+      .btn-primary { background: #0284c7; color: #fff; width: 100%; }
+      .btn-dark { background: #27272a; color: #e4e4e7; }
+      .btn-danger { background: #4c0519; color: #fda4af; }
+      .btn-sm { padding: 5px 8px; font-size: 11px; }
+      .row { display: flex; align-items: center; gap: 8px; }
+      .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      label.field { display: flex; flex-direction: column; gap: 4px; color: #d4d4d8; font-size: 11px; }
+      input[type="text"], input[type="password"], select {
+        width: 100%;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid #3f3f46;
+        background: #09090b;
+        color: #f4f4f5;
+        font-size: 12px;
+        outline: none;
+      }
+      input[type="text"]:focus, input[type="password"]:focus, select:focus { border-color: #38bdf8; }
+      input[type="color"] {
+        width: 100%;
+        height: 28px;
+        border: 1px solid #3f3f46;
+        border-radius: 6px;
+        background: #09090b;
+        cursor: pointer;
+      }
+      input[type="range"] { width: 100%; accent-color: #38bdf8; }
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        color: #e4e4e7;
+        font-size: 11.5px;
+      }
+      .check-row input { accent-color: #38bdf8; }
+      .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+      .chip {
+        padding: 3px 7px;
+        border-radius: 5px;
+        border: 1px solid #3f3f46;
+        background: #18181b;
+        color: #a1a1aa;
+        font-size: 10.5px;
+        cursor: pointer;
+      }
+      .chip.active { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
+      .msg { font-size: 11px; color: #34d399; min-height: 14px; }
+      .msg.err { color: #fb7185; }
+      .host-tag { color: #38bdf8; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>MangaAI Translator</h1>
+      <span class="badge">Phím tắt: Alt + M</span>
+    </div>
+
+    <div class="wrap">
+      <!-- Bật nhanh cho trang web hiện tại -->
+      <div class="card">
+        <button id="btnToggleHud" class="btn btn-primary">✨ Bật / Hiện thanh dịch trên trang này</button>
+        <label class="check-row">
+          <input type="checkbox" id="chkAutoDomain" />
+          <span>Tự động bật mỗi khi vào <span id="hostLabel" class="host-tag">trang này</span></span>
+        </label>
+      </div>
+
+      <!-- API Key & Model -->
+      <div class="card">
+        <div class="title">Gemini API &amp; Model</div>
+        <label class="field">
+          <span>Gemini API Key</span>
+          <input type="password" id="inpApiKey" placeholder="AIzaSy..." />
+        </label>
+
+        <div class="row-between">
+          <span style="font-size:11px;color:#d4d4d8;">Model Gemini</span>
+          <button id="btnFetchModels" class="btn btn-dark btn-sm">↻ Lấy model từ Key</button>
+        </div>
+        <input type="text" id="inpModel" placeholder="gemini-4-hydrogen" />
+        <div id="modelChips" class="chips"></div>
+        <div id="modelMsg" class="msg"></div>
+      </div>
+
+      <!-- Thể loại & Quy tắc dịch -->
+      <div class="card">
+        <div class="title">Thể loại &amp; Xưng hô</div>
+        <label class="field">
+          <span>Thể loại truyện đang đọc</span>
+          <select id="selGenre"></select>
+        </label>
+        <label class="check-row" style="color:#6ee7b7;">
+          <input type="checkbox" id="chkNoMayTao" />
+          <span>Khóa cứng: Cấm "mày - tao" giữa Nam và Nữ</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="chkStudyNotes" />
+          <span>Kèm phiên âm (Hiragana) &amp; ghi chú từ vựng</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="chkAutoScroll" />
+          <span>Tự động dịch ảnh khi cuộn chuột tới</span>
+        </label>
+      </div>
+
+      <!-- Tùy chỉnh Viền sáng & Thẻ dịch -->
+      <div class="card">
+        <div class="title">Khung sáng bóng thoại &amp; Thẻ dịch</div>
+        <div class="grid2">
+          <label class="field">
+            <span>Màu viền sáng</span>
+            <input type="color" id="inpBorderColor" />
+          </label>
+          <label class="field">
+            <span>Màu nền viền</span>
+            <input type="color" id="inpFillColor" />
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>Độ dày viền (<b id="lblBorderW">2.5</b>px)</span>
+            <input type="range" id="rngBorderW" min="1" max="8" step="0.5" />
+          </label>
+          <label class="field">
+            <span>Độ sáng nền (<b id="lblFillOp">20</b>%)</span>
+            <input type="range" id="rngFillOp" min="0" max="60" step="2" />
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">
+            <span>Cỡ chữ thẻ (<b id="lblFontSize">13</b>px)</span>
+            <input type="range" id="rngFontSize" min="11" max="20" step="1" />
+          </label>
+          <label class="field">
+            <span>Độ đậm thẻ (<b id="lblCardOp">92</b>%)</span>
+            <input type="range" id="rngCardOp" min="55" max="100" step="5" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Bộ nhớ lưu trữ bản dịch -->
+      <div class="card">
+        <div class="row-between">
+          <span class="title">Bộ nhớ đã lưu</span>
+          <span id="lblStats" style="font-size:11px;color:#34d399;">Đang kiểm tra...</span>
+        </div>
+        <div class="row">
+          <button id="btnExport" class="btn btn-dark btn-sm" style="flex:1;">⬇ Xuất JSON</button>
+          <button id="btnImport" class="btn btn-dark btn-sm" style="flex:1;">⬆ Nạp JSON</button>
+          <button id="btnClearCache" class="btn btn-danger btn-sm">🗑 Xóa</button>
+        </div>
+        <input type="file" id="inpImportFile" accept=".json" style="display:none;" />
+      </div>
+
+      <div id="saveMsg" class="msg" style="text-align:center;"></div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
