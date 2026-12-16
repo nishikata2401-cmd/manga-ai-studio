@@ -106,8 +106,10 @@ export const DEFAULT_SETTINGS = {
   strictNoMayTao: true,
   includeStudyNotes: true,
   viewMode: 'vi',
-  cardFontSize: 13,
-  cardOpacity: 0.92,
+  /** Khung dịch to gấp đôi mặc định (420px, chữ 16px) — có thể kéo góc thay đổi tùy ý */
+  defaultCardWidth: 420,
+  cardFontSize: 16,
+  cardOpacity: 0.93,
   highlightBorderColor: '#38bdf8',
   highlightBorderWidth: 2.5,
   highlightFillColor: '#38bdf8',
