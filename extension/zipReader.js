@@ -1,4 +1,4 @@
-const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|bmp|gif|avif)$/i;
+const IMAGE_EXT_REGEX = /\.(jpe?g|jfif|png|webp|bmp|gif|avif|tiff?)$/i;
 
 function guessMimeType(filename) {
   const lower = filename.toLowerCase();
@@ -10,66 +10,147 @@ function guessMimeType(filename) {
   return 'image/jpeg';
 }
 
+function normalizePath(raw) {
+  return String(raw || '').replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
 function extractFolderChapter(entryPath) {
-  const parts = entryPath.split('/').filter(Boolean);
+  const norm = normalizePath(entryPath);
+  const parts = norm.split('/').filter(Boolean);
   if (parts.length <= 1) return 'Mặc định';
   parts.pop();
   return parts.join(' / ');
 }
 
+function readUint64LE(view, offset) {
+  const lo = view.getUint32(offset, true);
+  const hi = view.getUint32(offset + 4, true);
+  return hi * 4294967296 + lo;
+}
+
 /**
- * Đọc mục lục Central Directory của file .CBZ / .ZIP cực nhanh (KHÔNG nạp cả file vào RAM)
+ * Kiểm tra chữ ký file & đọc mục lục Central Directory của ZIP / ZIP64 (KHÔNG nạp cả file vào RAM)
  */
 async function readZipEntries(file) {
+  if (file.size < 22) throw new Error('File quá nhỏ hoặc bị hỏng.');
+
+  // Kiểm tra 4 byte đầu để phát hiện file RAR / 7z bị đổi đuôi sang .cbz
+  const sigBytes = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  if (sigBytes[0] === 0x52 && sigBytes[1] === 0x61 && sigBytes[2] === 0x72 && sigBytes[3] === 0x21) {
+    throw new Error(
+      'File .cbz này thực chất là file RAR (.cbr) bị đổi đuôi! Bạn hãy giải nén rồi nén lại đúng định dạng .ZIP (hoặc đổi lại sang .ZIP bằng 7-Zip/WinRAR).'
+    );
+  }
+  if (sigBytes[0] === 0x37 && sigBytes[1] === 0x7a && sigBytes[2] === 0xbc && sigBytes[3] === 0xaf) {
+    throw new Error(
+      'File .cbz này thực chất là file 7-Zip (.cb7) bị đổi đuôi! Hãy giải nén rồi nén lại chuẩn .ZIP.'
+    );
+  }
+
   const tailSize = Math.min(file.size, 65557);
-  const tailBuf = await file.slice(file.size - tailSize, file.size).arrayBuffer();
+  const tailStart = file.size - tailSize;
+  const tailBuf = await file.slice(tailStart, file.size).arrayBuffer();
   const tailView = new DataView(tailBuf);
 
+  // Quét ngược tìm End of Central Directory (0x06054b50) hợp lệ
   let eocdPos = -1;
   for (let i = tailBuf.byteLength - 22; i >= 0; i--) {
     if (tailView.getUint32(i, true) === 0x06054b50) {
-      eocdPos = i;
-      break;
+      const commentLen = tailView.getUint16(i + 20, true);
+      if (i + 22 + commentLen <= tailBuf.byteLength) {
+        eocdPos = i;
+        break;
+      }
     }
   }
   if (eocdPos === -1) {
-    throw new Error('File không đúng định dạng nén ZIP / CBZ hợp lệ.');
+    throw new Error('Không tìm thấy cấu trúc ZIP chuẩn (EOCD) trong file này.');
   }
 
-  const cdSize = tailView.getUint32(eocdPos + 12, true);
-  const cdOffset = tailView.getUint32(eocdPos + 16, true);
+  let cdSize = tailView.getUint32(eocdPos + 12, true);
+  let cdOffset = tailView.getUint32(eocdPos + 16, true);
+
+  // Hỗ trợ ZIP64 nếu cdOffset hoặc cdSize chạm ngưỡng 0xffffffff
   if (cdOffset === 0xffffffff || cdSize === 0xffffffff) {
-    throw new Error('File ZIP64 quá lớn (>4GB) chưa được hỗ trợ trực tiếp.');
+    const locPos = eocdPos - 20;
+    if (locPos >= 0 && tailView.getUint32(locPos, true) === 0x07064b50) {
+      const z64EocdOffset = readUint64LE(tailView, locPos + 8);
+      const z64Buf = await file.slice(z64EocdOffset, z64EocdOffset + 56).arrayBuffer();
+      const z64View = new DataView(z64Buf);
+      if (z64View.getUint32(0, true) === 0x06064b50) {
+        cdSize = readUint64LE(z64View, 40);
+        cdOffset = readUint64LE(z64View, 48);
+      }
+    }
+  }
+
+  if (cdOffset + cdSize > file.size) {
+    throw new Error('Mục lục file ZIP bị hỏng hoặc cắt cụt.');
   }
 
   const cdBuf = await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
   const cdBytes = new Uint8Array(cdBuf);
   const cdView = new DataView(cdBuf);
-  const decoder = new TextDecoder('utf-8');
+  const decoder = new TextDecoder('utf-8', { fatal: false });
 
   const entries = [];
   let p = 0;
+
   while (p + 46 <= cdBytes.length) {
     if (cdView.getUint32(p, true) !== 0x02014b50) break;
+
     const method = cdView.getUint16(p + 10, true);
-    const compSize = cdView.getUint32(p + 20, true);
+    let compSize = cdView.getUint32(p + 20, true);
+    let uncompSize = cdView.getUint32(p + 24, true);
     const nameLen = cdView.getUint16(p + 28, true);
     const extraLen = cdView.getUint16(p + 30, true);
     const commentLen = cdView.getUint16(p + 32, true);
-    const localHeaderOffset = cdView.getUint32(p + 42, true);
+    let localHeaderOffset = cdView.getUint32(p + 42, true);
 
-    const name = decoder.decode(cdBytes.subarray(p + 46, p + 46 + nameLen));
+    const rawName = decoder.decode(cdBytes.subarray(p + 46, p + 46 + nameLen));
+    const normName = normalizePath(rawName);
+
+    // Đọc trường ZIP64 Extra Field nếu cần
+    if (
+      (compSize === 0xffffffff || uncompSize === 0xffffffff || localHeaderOffset === 0xffffffff) &&
+      extraLen > 0
+    ) {
+      let ep = p + 46 + nameLen;
+      const eEnd = ep + extraLen;
+      while (ep + 4 <= eEnd) {
+        const headerId = cdView.getUint16(ep, true);
+        const dataSize = cdView.getUint16(ep + 2, true);
+        ep += 4;
+        if (headerId === 0x0001) {
+          let zp = ep;
+          if (uncompSize === 0xffffffff && zp + 8 <= ep + dataSize) {
+            uncompSize = readUint64LE(cdView, zp);
+            zp += 8;
+          }
+          if (compSize === 0xffffffff && zp + 8 <= ep + dataSize) {
+            compSize = readUint64LE(cdView, zp);
+            zp += 8;
+          }
+          if (localHeaderOffset === 0xffffffff && zp + 8 <= ep + dataSize) {
+            localHeaderOffset = readUint64LE(cdView, zp);
+          }
+          break;
+        }
+        ep += dataSize;
+      }
+    }
+
     p += 46 + nameLen + extraLen + commentLen;
 
-    const baseName = name.split('/').pop() || '';
+    const baseName = normName.split('/').pop() || '';
     if (
-      !name.endsWith('/') &&
-      !name.startsWith('__MACOSX/') &&
+      !normName.endsWith('/') &&
+      !normName.startsWith('__MACOSX/') &&
       !baseName.startsWith('._') &&
-      IMAGE_EXT_REGEX.test(name) &&
+      IMAGE_EXT_REGEX.test(normName) &&
       (method === 0 || method === 8)
     ) {
-      entries.push({ name, method, compSize, localHeaderOffset });
+      entries.push({ name: normName, method, compSize, localHeaderOffset });
     }
   }
 
@@ -95,7 +176,7 @@ async function extractZipEntryBlob(file, entry) {
   return outBlob.slice(0, outBlob.size, mime);
 }
 
-async function createThumbFromBlob(blob, maxWidth = 230) {
+async function createThumbFromBlob(blob, maxWidth = 210) {
   try {
     const bitmap = await createImageBitmap(blob);
     const scale = Math.min(1, maxWidth / bitmap.width);
@@ -113,9 +194,8 @@ async function createThumbFromBlob(blob, maxWidth = 230) {
   }
 }
 
-/** Bộ nhớ đệm LRU giới hạn RAM để lướt 1000+ trang không bao giờ nặng máy */
 class ObjectUrlLRU {
-  constructor(maxSize = 26) {
+  constructor(maxSize = 30) {
     this.maxSize = maxSize;
     this.map = new Map();
   }
@@ -145,7 +225,7 @@ class ObjectUrlLRU {
   }
 }
 
-const fullCache = new ObjectUrlLRU(26);
+const fullCache = new ObjectUrlLRU(30);
 const thumbCache = new Map();
 
 export function clearReaderCaches() {
@@ -180,7 +260,7 @@ export async function loadLocalMangaFiles(fileList) {
       const getThumbUrl = async () => {
         if (thumbCache.has(id)) return thumbCache.get(id);
         const blob = await getBlob();
-        const t = await createThumbFromBlob(blob, 230);
+        const t = await createThumbFromBlob(blob, 210);
         thumbCache.set(id, t);
         return t;
       };
@@ -191,18 +271,12 @@ export async function loadLocalMangaFiles(fileList) {
         chapterName: extractFolderChapter(entry.name),
         getImageUrl,
         getThumbUrl,
-        blocks: [],
-        status: 'idle',
-        error: '',
-        fromCache: false,
-        expanded: {},
       };
     });
 
     return { bookKey, bookTitle, pages };
   }
 
-  // Hoặc mở nhiều ảnh rời
   const imgs = files
     .filter((f) => IMAGE_EXT_REGEX.test(f.name) || f.type.startsWith('image/'))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
@@ -225,7 +299,7 @@ export async function loadLocalMangaFiles(fileList) {
     };
     const getThumbUrl = async () => {
       if (thumbCache.has(id)) return thumbCache.get(id);
-      const t = await createThumbFromBlob(file, 230);
+      const t = await createThumbFromBlob(file, 210);
       thumbCache.set(id, t);
       return t;
     };
@@ -236,11 +310,6 @@ export async function loadLocalMangaFiles(fileList) {
       chapterName: 'Ảnh rời',
       getImageUrl,
       getThumbUrl,
-      blocks: [],
-      status: 'idle',
-      error: '',
-      fromCache: false,
-      expanded: {},
     };
   });
 
@@ -264,26 +333,4 @@ export function extractChapters(pages) {
     }
   }
   return chapters;
-}
-
-export async function compressUrlForAI(url, maxDim = 1280, quality = 0.8) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const longest = Math.max(img.naturalWidth, img.naturalHeight);
-      const scale = longest > maxDim ? maxDim / longest : 1;
-      const w = Math.max(1, Math.round(img.naturalWidth * scale));
-      const h = Math.max(1, Math.round(img.naturalHeight * scale));
-      const c = document.createElement('canvas');
-      c.width = w;
-      c.height = h;
-      const ctx = c.getContext('2d');
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      resolve(c.toDataURL('image/jpeg', quality));
-    };
-    img.onerror = reject;
-    img.src = url;
-  });
 }
