@@ -210,6 +210,8 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   const [hoveredBubbleId, setHoveredBubbleId] = useState<string | null>(null);
   const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Đo chiều cao DOM thật của từng thẻ dịch để tách khoảng cách 14px tuyệt đối
   const [measuredHeights, setMeasuredHeights] = useState<Record<string, number>>({});
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
@@ -323,7 +325,7 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
     measuredHeights,
   ]);
 
-  // Đo chính xác chiều cao DOM thật của từng thẻ dịch sau khi render để không bao giờ chồng đè nhau!
+  // Đo chính xác chiều cao DOM thật của từng thẻ dịch sau khi render để không bao giờ chồng đè nhau
   useLayoutEffect(() => {
     if (!inRenderZone || page.blocks.length === 0) return;
     let changed = false;
@@ -338,7 +340,7 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
     if (changed) setMeasuredHeights(next);
   }, [inRenderZone, page.blocks, viewMode, settings.cardFontSize, expandedCardIds, displayWidth]);
 
-  // Nếu trang cực kỳ dày đặc thoại làm thẻ tràn xuống dưới mép ảnh -> tự động thêm khoảng trống đáy để không đè sang trang sau!
+  // Nếu trang cực kỳ dày đặc thoại làm thẻ kéo xuống quá đáy ảnh -> tự giãn khoảng cách tới trang tiếp theo
   const extraBottomMargin = useMemo(() => {
     let maxBottom = displayHeight;
     for (const c of callouts) {
@@ -347,27 +349,7 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
       if (bottom > maxBottom) maxBottom = bottom;
     }
     return Math.max(0, Math.ceil(maxBottom - displayHeight));
-  }, [callouts, measuredHeights, displayHeight]); => {
-    if (!inRenderZone || page.blocks.length === 0) return [];
-    return computeCalloutLayout(
-      page.blocks,
-      displayWidth,
-      displayHeight,
-      cardWidth,
-      marginGap,
-      viewMode,
-      settings.cardFontSize
-    );
-  }, [
-    inRenderZone,
-    page.blocks,
-    displayWidth,
-    displayHeight,
-    cardWidth,
-    marginGap,
-    viewMode,
-    settings.cardFontSize,
-  ]);
+  }, [callouts, measuredHeights, displayHeight]);
 
   const handleCopy = (id: string, text: string) => {
     void navigator.clipboard?.writeText(text);
@@ -379,7 +361,12 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   const fillRgba = hexToRgba(settings.highlightFillColor, settings.highlightFillOpacity);
 
   return (
-    <div ref={slotRef} data-page-index={page.index} className="flex flex-col items-center mb-8">
+    <div
+      ref={slotRef}
+      data-page-index={page.index}
+      className="flex flex-col items-center"
+      style={{ marginBottom: `${32 + extraBottomMargin}px` }}
+    >
       <div
         className="mb-2 flex items-center justify-between gap-2 text-xs px-1"
         style={{ width: `${displayWidth}px` }}
@@ -545,6 +532,10 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
             return (
               <div
                 key={`card-${c.block.id}`}
+                ref={(el) => {
+                  if (el) cardRefs.current.set(c.block.id, el);
+                  else cardRefs.current.delete(c.block.id);
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   onSelectBlock(page.id, isSelected ? null : c.block.id);
@@ -700,7 +691,6 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [scrollRootEl, setScrollRootEl] = useState<HTMLDivElement | null>(null);
 
-  // Giữ chỉ số trang mục tiêu & khóa IntersectionObserver tạm thời khi nhảy trang chủ động
   const latestActiveIndexRef = useRef(activeIndex);
   latestActiveIndexRef.current = activeIndex;
   const ignoreObserverUntilRef = useRef(0);
@@ -717,7 +707,6 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
     [onActiveIndexChange]
   );
 
-  // CHỈ chạy khi người dùng chủ động chọn trang / nhập số trang (scrollRequestToken đổi)
   useEffect(() => {
     if (readingLayout !== 'scroll' || scrollRequestToken === 0) return;
     const container = scrollContainerRef.current;
