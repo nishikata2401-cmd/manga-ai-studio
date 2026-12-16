@@ -5,85 +5,22 @@
     <title>MangaAI Translator</title>
     <style>
       * { box-sizing: border-box; margin: 0; padding: 0; }
-      body {
-        width: 410px;
-        max-height: 600px;
-        overflow-y: auto;
-        background: #09090b;
-        color: #f4f4f5;
-        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-        font-size: 12px;
-      }
-      .header {
-        padding: 11px 14px;
-        background: #18181b;
-        border-bottom: 1px solid #27272a;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
+      body { width: 410px; max-height: 600px; overflow-y: auto; background: #09090b; color: #f4f4f5; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; font-size: 12px; }
+      .header { padding: 11px 14px; background: #18181b; border-bottom: 1px solid #27272a; display: flex; align-items: center; justify-content: space-between; }
       .header h1 { font-size: 14px; font-weight: 700; color: #38bdf8; }
-      .badge {
-        font-size: 10px;
-        padding: 2px 7px;
-        border-radius: 999px;
-        background: #27272a;
-        color: #a1a1aa;
-      }
-      .tabs {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        background: #121216;
-        border-bottom: 1px solid #27272a;
-      }
-      .tab-btn {
-        border: none;
-        border-bottom: 2px solid transparent;
-        background: transparent;
-        color: #a1a1aa;
-        padding: 9px 10px;
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-        transition: color 0.15s, border-color 0.15s;
-      }
-      .tab-btn.active {
-        color: #38bdf8;
-        border-bottom-color: #38bdf8;
-        background: rgba(56, 189, 248, 0.06);
-      }
-      .tab-btn.vocab.active {
-        color: #fbbf24;
-        border-bottom-color: #fbbf24;
-        background: rgba(251, 191, 36, 0.06);
-      }
+      .badge { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: #27272a; color: #a1a1aa; }
+      .tabs { display: grid; grid-template-columns: 1fr 1fr; background: #121216; border-bottom: 1px solid #27272a; }
+      .tab-btn { border: none; border-bottom: 2px solid transparent; background: transparent; color: #a1a1aa; padding: 9px 10px; font-size: 12px; font-weight: 700; cursor: pointer; }
+      .tab-btn.active { color: #38bdf8; border-bottom-color: #38bdf8; background: rgba(56,189,248,0.06); }
+      .tab-btn.vocab.active { color: #fbbf24; border-bottom-color: #fbbf24; background: rgba(251,191,36,0.06); }
       .wrap { padding: 12px 14px; display: flex; flex-direction: column; gap: 11px; }
       .hidden { display: none !important; }
-      .card {
-        background: #121216;
-        border: 1px solid #27272a;
-        border-radius: 10px;
-        padding: 10px 12px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
+      .card { background: #121216; border: 1px solid #27272a; border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
       .title { font-size: 11px; font-weight: 700; text-transform: uppercase; color: #a1a1aa; letter-spacing: 0.4px; }
-      .btn {
-        border: none;
-        border-radius: 8px;
-        padding: 8px 10px;
-        font-size: 12px;
-        font-weight: 600;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        transition: opacity 0.15s;
-      }
+      .btn { border: none; border-radius: 8px; padding: 8px 10px; font-size: 12px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
       .btn:hover { opacity: 0.92; }
       .btn-primary { background: #0284c7; color: #fff; width: 100%; }
+      .btn-cbz { background: #1e293b; border: 1px solid #38bdf8; color: #e0f2fe; width: 100%; }
       .btn-dark { background: #27272a; color: #e4e4e7; }
       .btn-danger { background: #4c0519; color: #fda4af; }
       .btn-sm { padding: 5px 8px; font-size: 11px; }
@@ -91,135 +28,36 @@
       .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
       .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       label.field { display: flex; flex-direction: column; gap: 4px; color: #d4d4d8; font-size: 11px; }
-      input[type="text"], textarea, select {
-        width: 100%;
-        padding: 6px 8px;
-        border-radius: 6px;
-        border: 1px solid #3f3f46;
-        background: #09090b;
-        color: #f4f4f5;
-        font-size: 11.5px;
-        outline: none;
-        font-family: inherit;
-      }
+      input[type="text"], textarea, select { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #3f3f46; background: #09090b; color: #f4f4f5; font-size: 11.5px; outline: none; font-family: inherit; }
       textarea { resize: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
       input[type="text"]:focus, textarea:focus, select:focus { border-color: #38bdf8; }
-      input[type="color"] {
-        width: 100%;
-        height: 28px;
-        border: 1px solid #3f3f46;
-        border-radius: 6px;
-        background: #09090b;
-        cursor: pointer;
-      }
+      input[type="color"] { width: 100%; height: 28px; border: 1px solid #3f3f46; border-radius: 6px; background: #09090b; cursor: pointer; }
       input[type="range"] { width: 100%; accent-color: #38bdf8; }
-      .check-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        cursor: pointer;
-        color: #e4e4e7;
-        font-size: 11.5px;
-      }
+      .check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e4e4e7; font-size: 11.5px; }
       .check-row input { accent-color: #38bdf8; }
       .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-      .chip {
-        padding: 3px 7px;
-        border-radius: 5px;
-        border: 1px solid #3f3f46;
-        background: #18181b;
-        color: #a1a1aa;
-        font-size: 10.5px;
-        cursor: pointer;
-      }
+      .chip { padding: 3px 7px; border-radius: 5px; border: 1px solid #3f3f46; background: #18181b; color: #a1a1aa; font-size: 10.5px; cursor: pointer; }
       .chip.active { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
       .key-list { display: flex; flex-direction: column; gap: 5px; max-height: 115px; overflow-y: auto; }
-      .key-item {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 5px 8px;
-        border-radius: 7px;
-        border: 1px solid #27272a;
-        background: #18181b;
-        gap: 6px;
-      }
-      .key-item.active {
-        border-color: rgba(52, 211, 153, 0.55);
-        background: rgba(6, 78, 59, 0.35);
-      }
-      .key-main {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex: 1;
-        min-width: 0;
-        background: transparent;
-        border: none;
-        color: #f4f4f5;
-        cursor: pointer;
-        text-align: left;
-        font-size: 11px;
-      }
+      .key-item { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; border-radius: 7px; border: 1px solid #27272a; background: #18181b; gap: 6px; }
+      .key-item.active { border-color: rgba(52,211,153,0.55); background: rgba(6,78,59,0.35); }
+      .key-main { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; background: transparent; border: none; color: #f4f4f5; cursor: pointer; text-align: left; font-size: 11px; }
       .key-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; }
-      .key-tag {
-        font-size: 9.5px;
-        padding: 1px 6px;
-        border-radius: 999px;
-        background: rgba(16, 185, 129, 0.25);
-        color: #6ee7b7;
-        font-weight: 700;
-        flex-shrink: 0;
-      }
-      .key-del {
-        border: none;
-        background: transparent;
-        color: #71717a;
-        cursor: pointer;
-        padding: 2px 5px;
-        border-radius: 4px;
-        font-size: 11px;
-      }
-      .key-del:hover { color: #fb7185; background: rgba(244, 63, 94, 0.15); }
+      .key-tag { font-size: 9.5px; padding: 1px 6px; border-radius: 999px; background: rgba(16,185,129,0.25); color: #6ee7b7; font-weight: 700; flex-shrink: 0; }
+      .key-del { border: none; background: transparent; color: #71717a; cursor: pointer; padding: 2px 5px; border-radius: 4px; font-size: 11px; }
+      .key-del:hover { color: #fb7185; background: rgba(244,63,94,0.15); }
       .msg { font-size: 11px; color: #34d399; min-height: 14px; }
       .msg.err { color: #fb7185; }
       .host-tag { color: #38bdf8; font-weight: 600; }
-
-      /* Danh sách từ vựng đã lưu */
       .vocab-list { display: flex; flex-direction: column; gap: 8px; max-height: 410px; overflow-y: auto; }
-      .vocab-card {
-        background: #121216;
-        border: 1px solid #27272a;
-        border-radius: 10px;
-        padding: 9px 11px;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
+      .vocab-card { background: #121216; border: 1px solid #27272a; border-radius: 10px; padding: 9px 11px; display: flex; flex-direction: column; gap: 4px; }
       .vocab-word { font-size: 14px; font-weight: 700; color: #fde68a; word-break: break-word; }
       .vocab-read { font-size: 11.5px; color: #7dd3fc; }
       .vocab-mean { font-size: 12.5px; color: #f4f4f5; line-height: 1.4; }
       .vocab-note { font-size: 11px; color: #6ee7b7; }
-      .vocab-ctx {
-        font-size: 11px;
-        color: #a1a1aa;
-        background: #09090b;
-        border-left: 2px solid #38bdf8;
-        padding: 4px 7px;
-        border-radius: 4px;
-        margin-top: 2px;
-        word-break: break-word;
-      }
+      .vocab-ctx { font-size: 11px; color: #a1a1aa; background: #09090b; border-left: 2px solid #38bdf8; padding: 4px 7px; border-radius: 4px; margin-top: 2px; word-break: break-word; }
       .vocab-tools { display: flex; align-items: center; gap: 4px; }
-      .vbtn {
-        border: none;
-        background: #27272a;
-        color: #d4d4d8;
-        border-radius: 5px;
-        padding: 3px 6px;
-        font-size: 11px;
-        cursor: pointer;
-      }
+      .vbtn { border: none; background: #27272a; color: #d4d4d8; border-radius: 5px; padding: 3px 6px; font-size: 11px; cursor: pointer; }
       .vbtn:hover { background: #3f3f46; color: #fff; }
       .vbtn.del:hover { background: #881337; color: #ffe4e6; }
     </style>
@@ -241,13 +79,8 @@
     <!-- TAB 1: CÀI ĐẶT -->
     <div id="paneSettings" class="wrap">
       <div class="card">
-        <button id="btnToggleHud" class="btn btn-primary">✨ Bật / Hiện nút dịch trên trang này</button>
-        <button id="btnOpenCbzReader" class="btn btn-dark" style="width:100%;border:1px solid #3f3f46;">
-          📂 Mở file .CBZ / Ảnh (Đọc như trang web)
-        </button>
-        <button id="btnOpenCbzReader" class="btn btn-dark" style="width:100%;border:1px solid #3f3f46;">
-          📂 Mở file .CBZ / Ảnh (Đọc &amp; Dịch offline)
-        </button>
+        <button id="btnToggleHud" class="btn btn-primary">✨ Bật / Hiện nút dịch trên trang web này</button>
+        <button id="btnOpenCbzReader" class="btn btn-cbz">📂 Mở file .CBZ / Ảnh (Đọc như trang web)</button>
         <label class="check-row">
           <input type="checkbox" id="chkAutoDomain" />
           <span>Tự động bật mỗi khi vào <span id="hostLabel" class="host-tag">trang này</span></span>
@@ -259,20 +92,11 @@
           <span class="title">Danh sách API Key (<span id="lblKeyCount">0</span>)</span>
           <span style="font-size:10px;color:#34d399;">Tự đổi Key khi lỗi / 429</span>
         </div>
-
         <div class="row" style="align-items:flex-start;">
-          <textarea
-            id="inpNewKeys"
-            rows="2"
-            placeholder="Dán 1 hoặc nhiều Key (mỗi dòng 1 key AIzaSy...)"
-          ></textarea>
-          <button id="btnAddKeys" class="btn btn-primary btn-sm" style="width:auto;padding:8px 10px;flex-shrink:0;">
-            + Thêm
-          </button>
+          <textarea id="inpNewKeys" rows="2" placeholder="Dán 1 hoặc nhiều Key (mỗi dòng 1 key AIzaSy...)"></textarea>
+          <button id="btnAddKeys" class="btn btn-primary btn-sm" style="width:auto;padding:8px 10px;flex-shrink:0;">+ Thêm</button>
         </div>
-
         <div id="keyList" class="key-list"></div>
-
         <div class="row-between" style="margin-top:2px;">
           <span style="font-size:11px;color:#d4d4d8;">Model Gemini</span>
           <button id="btnFetchModels" class="btn btn-dark btn-sm">↻ Lấy model từ Key</button>
@@ -305,7 +129,7 @@
       <div class="card">
         <div class="title">Kích thước Khung dịch &amp; Viền sáng bóng thoại</div>
         <label class="field">
-          <span>Độ rộng khung dịch mặc định (<b id="lblCardW">420</b>px — có thể kéo góc tùy chỉnh)</span>
+          <span>Độ rộng khung dịch mặc định (<b id="lblCardW">420</b>px)</span>
           <input type="range" id="rngCardW" min="260" max="620" step="10" />
         </label>
         <div class="grid2">
@@ -319,24 +143,12 @@
           </label>
         </div>
         <div class="grid2">
-          <label class="field">
-            <span>Màu viền sáng</span>
-            <input type="color" id="inpBorderColor" />
-          </label>
-          <label class="field">
-            <span>Màu nền viền</span>
-            <input type="color" id="inpFillColor" />
-          </label>
+          <label class="field"><span>Màu viền sáng</span><input type="color" id="inpBorderColor" /></label>
+          <label class="field"><span>Màu nền viền</span><input type="color" id="inpFillColor" /></label>
         </div>
         <div class="grid2">
-          <label class="field">
-            <span>Độ dày viền (<b id="lblBorderW">2.5</b>px)</span>
-            <input type="range" id="rngBorderW" min="1" max="8" step="0.5" />
-          </label>
-          <label class="field">
-            <span>Độ sáng nền (<b id="lblFillOp">20</b>%)</span>
-            <input type="range" id="rngFillOp" min="0" max="60" step="2" />
-          </label>
+          <label class="field"><span>Độ dày viền (<b id="lblBorderW">2.5</b>px)</span><input type="range" id="rngBorderW" min="1" max="8" step="0.5" /></label>
+          <label class="field"><span>Độ sáng nền (<b id="lblFillOp">20</b>%)</span><input type="range" id="rngFillOp" min="0" max="60" step="2" /></label>
         </div>
       </div>
 
@@ -356,7 +168,7 @@
       <div id="saveMsg" class="msg" style="text-align:center;"></div>
     </div>
 
-    <!-- TAB 2: SỔ TỪ VỰNG & CÂU ĐÃ LƯU -->
+    <!-- TAB 2: SỔ TỪ VỰNG ĐÃ LƯU -->
     <div id="paneVocab" class="wrap hidden">
       <div class="row">
         <input type="text" id="inpVocabSearch" placeholder="🔍 Tìm từ gốc, phiên âm hoặc nghĩa tiếng Việt..." />
