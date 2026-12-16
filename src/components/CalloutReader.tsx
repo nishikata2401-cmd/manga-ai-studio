@@ -12,7 +12,15 @@ import {
   Volume2,
   Wand2,
 } from 'lucide-react';
-import { AppSettings, MangaPage, ReadingLayout, TextBlock, ViewMode } from '../types/manga';
+import { READER_THEMES, resolveReaderBgColor } from '../data/mangaGenres';
+import {
+  AppSettings,
+  BubbleShape,
+  MangaPage,
+  ReadingLayout,
+  TextBlock,
+  ViewMode,
+} from '../types/manga';
 import { computeCalloutLayout, ComputedCallout } from '../utils/calloutLayout';
 
 interface CalloutReaderProps {
@@ -29,6 +37,118 @@ interface CalloutReaderProps {
   onSelectBlock: (pageId: string, blockId: string | null) => void;
   onUpdateBlock: (pageId: string, blockId: string, patch: Partial<TextBlock>) => void;
   onTranslatePage: (page: MangaPage) => void;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return `rgba(56, 189, 248, ${alpha})`;
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/** Tạo đường bo gợn mây ôm theo bóng thoại suy nghĩ */
+function buildCloudPath(x: number, y: number, w: number, h: number): string {
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const rx = w / 2;
+  const ry = h / 2;
+  const bumps = 14;
+  const pts: Array<{ x: number; y: number }> = [];
+
+  for (let i = 0; i < bumps; i++) {
+    const angle = (i / bumps) * Math.PI * 2;
+    pts.push({
+      x: cx + Math.cos(angle) * rx * 0.96,
+      y: cy + Math.sin(angle) * ry * 0.96,
+    });
+  }
+
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < bumps; i++) {
+    const next = pts[(i + 1) % bumps];
+    const midAngle = ((i + 0.5) / bumps) * Math.PI * 2;
+    const ctrlX = cx + Math.cos(midAngle) * rx * 1.12;
+    const ctrlY = cy + Math.sin(midAngle) * ry * 1.12;
+    d += ` Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${next.x.toFixed(1)} ${next.y.toFixed(1)}`;
+  }
+  return `${d} Z`;
+}
+
+/** Tạo đường bo gai nhọn ôm theo bóng thoại hét lớn */
+function buildSpikyPath(x: number, y: number, w: number, h: number): string {
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const rx = w / 2;
+  const ry = h / 2;
+  const spikes = 16;
+  const parts: string[] = [];
+
+  for (let i = 0; i < spikes * 2; i++) {
+    const angle = (i / (spikes * 2)) * Math.PI * 2;
+    const mult = i % 2 === 0 ? 1.08 : 0.88;
+    const px = cx + Math.cos(angle) * rx * mult;
+    const py = cy + Math.sin(angle) * ry * mult;
+    parts.push(`${i === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`);
+  }
+  return `${parts.join(' ')} Z`;
+}
+
+/** Vẽ khung sáng theo đúng hình dạng bóng thoại gốc (hoặc khung bo quanh chữ nền) */
+function renderBubbleShapeHighlight(
+  shape: BubbleShape | undefined,
+  rect: { x: number; y: number; w: number; h: number },
+  borderColor: string,
+  borderWidth: number,
+  fillRgba: string
+) {
+  const { x, y, w, h } = rect;
+  const kind: BubbleShape = shape || 'oval';
+  const commonProps = {
+    fill: fillRgba,
+    stroke: borderColor,
+    strokeWidth: borderWidth,
+    style: {
+      filter: `drop-shadow(0 0 8px ${hexToRgba(borderColor, 0.75)})`,
+    },
+  };
+
+  if (kind === 'oval') {
+    return (
+      <ellipse
+        cx={x + w / 2}
+        cy={y + h / 2}
+        rx={Math.max(8, w / 2 + 2)}
+        ry={Math.max(8, h / 2 + 2)}
+        {...commonProps}
+      />
+    );
+  }
+  if (kind === 'cloud') {
+    return <path d={buildCloudPath(x, y, w, h)} {...commonProps} />;
+  }
+  if (kind === 'spiky') {
+    return <path d={buildSpikyPath(x, y, w, h)} strokeLinejoin="round" {...commonProps} />;
+  }
+  if (kind === 'bg') {
+    // Thoại ở nền tranh: bo khung gọn quanh phần chữ
+    return (
+      <rect
+        x={x - 3}
+        y={y - 3}
+        width={w + 6}
+        height={h + 6}
+        rx={8}
+        strokeDasharray="6 3"
+        {...commonProps}
+      />
+    );
+  }
+  // rect: khung dẫn chuyện hình chữ nhật
+  return <rect x={x - 2} y={y - 2} width={w + 4} height={h + 4} rx={4} {...commonProps} />;
 }
 
 function speakText(text: string) {
@@ -59,6 +179,7 @@ function openDictionary(text: string) {
 interface SinglePageStageProps {
   page: MangaPage;
   forceMountImage: boolean;
+  isLightTheme: boolean;
   viewMode: ViewMode;
   zoom: number;
   settings: AppSettings;
@@ -74,6 +195,7 @@ interface SinglePageStageProps {
 const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   page,
   forceMountImage,
+  isLightTheme,
   viewMode,
   zoom,
   settings,
@@ -90,7 +212,7 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   const [imgUrl, setImgUrl] = useState('');
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 800, h: 1150 });
 
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [hoveredBubbleId, setHoveredBubbleId] = useState<string | null>(null);
   const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -102,7 +224,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
     origDy: number;
   } | null>(null);
 
-  // Lazy mount/unmount ảnh cho chế độ Cuộn dọc 1000+ trang không tốn RAM
   useEffect(() => {
     if (forceMountImage) {
       setInRenderZone(true);
@@ -137,7 +258,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
     };
   }, [forceMountImage, scrollRoot, page.index, onBecomeVisibleInViewport]);
 
-  // Nạp dữ liệu ảnh gốc chỉ khi trang nằm trong vùng nhìn thấy
   useEffect(() => {
     if (!inRenderZone) {
       setImgUrl('');
@@ -155,7 +275,6 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
     };
   }, [inRenderZone, page]);
 
-  // Kéo thả thẻ dịch
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
       const drag = dragRef.current;
@@ -194,7 +313,16 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
       viewMode,
       settings.cardFontSize
     );
-  }, [inRenderZone, page.blocks, displayWidth, displayHeight, cardWidth, marginGap, viewMode, settings.cardFontSize]);
+  }, [
+    inRenderZone,
+    page.blocks,
+    displayWidth,
+    displayHeight,
+    cardWidth,
+    marginGap,
+    viewMode,
+    settings.cardFontSize,
+  ]);
 
   const handleCopy = (id: string, text: string) => {
     void navigator.clipboard?.writeText(text);
@@ -203,25 +331,32 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   };
 
   const shortName = page.name.split('/').pop() || page.name;
+  const fillRgba = hexToRgba(settings.highlightFillColor, settings.highlightFillOpacity);
 
   return (
-    <div
-      ref={slotRef}
-      data-page-index={page.index}
-      className="flex flex-col items-center mb-8"
-    >
-      {/* Thanh tiêu đề nhỏ gọn ngay trên mỗi trang */}
+    <div ref={slotRef} data-page-index={page.index} className="flex flex-col items-center mb-8">
+      {/* Thanh tiêu đề nhỏ trên đầu mỗi trang */}
       <div
         className="mb-2 flex items-center justify-between gap-2 text-xs px-1"
         style={{ width: `${displayWidth}px` }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 font-bold text-[11px]">
+          <span
+            className={`px-2 py-0.5 rounded border font-bold text-[11px] ${
+              isLightTheme
+                ? 'bg-white/90 border-zinc-300 text-zinc-800'
+                : 'bg-zinc-900/90 border-zinc-800 text-zinc-300'
+            }`}
+          >
             Trang #{page.index + 1}
           </span>
-          <span className="text-[11px] text-zinc-500 truncate">{shortName}</span>
+          <span
+            className={`text-[11px] truncate ${isLightTheme ? 'text-zinc-600' : 'text-zinc-500'}`}
+          >
+            {shortName}
+          </span>
           {page.status === 'done' && page.fromCache && (
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shrink-0">
               ⚡ Đã lưu ({page.blocks.length} ô)
             </span>
           )}
@@ -229,16 +364,19 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {page.status === 'processing' ? (
-            <span className="px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 flex items-center gap-1 text-[11px]">
+            <span className="px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-400 flex items-center gap-1 text-[11px]">
               <Loader2 className="w-3 h-3 animate-spin" /> Đang dịch...
             </span>
           ) : (
             <button
-              onClick={() => onTranslatePage(page)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTranslatePage(page);
+              }}
               disabled={isBusy}
               className={`px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1 transition disabled:opacity-40 ${
                 page.blocks.length > 0
-                  ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                  ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
                   : 'bg-sky-600 hover:bg-sky-500 text-white shadow'
               }`}
             >
@@ -249,18 +387,21 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
         </div>
       </div>
 
-      {/* Hiển thị chi tiết nguyên nhân nếu trang bị lỗi chấm than đỏ */}
+      {/* Thông báo lỗi nếu trang bị chấm than */}
       {page.status === 'error' && page.errorMessage && (
         <div
           style={{ width: `${displayWidth}px` }}
-          className="mb-2 px-3 py-2 rounded-lg bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 flex items-start justify-between gap-2"
+          className="mb-2 px-3 py-2 rounded-lg bg-rose-950/85 border border-rose-500/50 text-xs text-rose-200 flex items-start justify-between gap-2"
         >
           <div className="flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             <span>{page.errorMessage}</span>
           </div>
           <button
-            onClick={() => onTranslatePage(page)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTranslatePage(page);
+            }}
             disabled={isBusy}
             className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold shrink-0"
           >
@@ -269,9 +410,10 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
         </div>
       )}
 
-      {/* Khung trang truyện gốc + SVG dây nối + Thẻ dịch nổi 2 bên */}
+      {/* Trang truyện gốc (sạch tinh, không dây nối, chỉ làm sáng đúng hình dạng bóng thoại khi bấm chọn) */}
       <div
-        className="relative shadow-2xl ring-1 ring-zinc-800 bg-zinc-900 select-none"
+        onClick={() => onSelectBlock(page.id, null)}
+        className="relative shadow-2xl ring-1 ring-black/30 bg-zinc-900 select-none"
         style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
       >
         {inRenderZone && imgUrl ? (
@@ -293,7 +435,7 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
           </div>
         )}
 
-        {/* Lớp SVG vẽ khung thoại & dây nối */}
+        {/* Lớp SVG CHỈ vẽ khung sáng đúng hình dạng bóng thoại khi người dùng bấm vào thẻ dịch (hoặc hover ở chế độ Luyện đọc) */}
         {inRenderZone && callouts.length > 0 && (
           <svg
             className="absolute inset-0 pointer-events-none"
@@ -302,46 +444,18 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
             style={{ overflow: 'visible', zIndex: 10 }}
           >
             {callouts.map((c) => {
-              const isActive = hoveredId === c.block.id || selectedBlockId === c.block.id;
-              const showCardAndLine = viewMode !== 'hover' || isActive;
-
-              const strokeColor = isActive
-                ? 'rgba(56, 189, 248, 0.95)'
-                : viewMode === 'hover'
-                  ? 'rgba(148, 163, 184, 0.38)'
-                  : 'rgba(148, 163, 184, 0.55)';
-
-              const midX = (c.bubbleAnchor.x + c.cardAnchor.x) / 2;
-              const pathD = `M ${c.bubbleAnchor.x} ${c.bubbleAnchor.y} C ${midX} ${c.bubbleAnchor.y}, ${midX} ${c.cardAnchor.y}, ${c.cardAnchor.x} ${c.cardAnchor.y}`;
+              const isSelected = selectedBlockId === c.block.id;
+              const isHoverReveal = viewMode === 'hover' && hoveredBubbleId === c.block.id;
+              if (!isSelected && !isHoverReveal) return null;
 
               return (
-                <g key={`svg-${c.block.id}`}>
-                  <rect
-                    x={c.bubbleRect.x}
-                    y={c.bubbleRect.y}
-                    width={c.bubbleRect.w}
-                    height={c.bubbleRect.h}
-                    rx={6}
-                    fill={isActive ? 'rgba(56, 189, 248, 0.12)' : 'transparent'}
-                    stroke={strokeColor}
-                    strokeWidth={isActive ? 2 : 1.2}
-                    strokeDasharray={viewMode === 'hover' && !isActive ? '4 3' : undefined}
-                  />
-                  {showCardAndLine && (
-                    <>
-                      <path
-                        d={pathD}
-                        fill="none"
-                        stroke={isActive ? 'rgba(56, 189, 248, 0.95)' : 'rgba(148, 163, 184, 0.65)'}
-                        strokeWidth={isActive ? 2 : 1.3}
-                      />
-                      <circle
-                        cx={c.bubbleAnchor.x}
-                        cy={c.bubbleAnchor.y}
-                        r={isActive ? 4 : 3}
-                        fill={isActive ? '#38bdf8' : '#94a3b8'}
-                      />
-                    </>
+                <g key={`hl-${c.block.id}`}>
+                  {renderBubbleShapeHighlight(
+                    c.block.shape,
+                    c.bubbleRect,
+                    settings.highlightBorderColor,
+                    settings.highlightBorderWidth,
+                    fillRgba
                   )}
                 </g>
               );
@@ -349,13 +463,19 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
           </svg>
         )}
 
-        {/* Vùng bắt chuột trên ô thoại gốc */}
+        {/* Vùng tương tác ẩn trên từng ô thoại gốc (chỉ dùng cho chế độ Luyện đọc hover hoặc click chọn trực tiếp) */}
         {inRenderZone &&
           callouts.map((c) => (
             <div
               key={`hit-${c.block.id}`}
-              onMouseEnter={() => setHoveredId(c.block.id)}
-              onMouseLeave={() => setHoveredId((cur) => (cur === c.block.id ? null : cur))}
+              onMouseEnter={() => {
+                if (viewMode === 'hover') setHoveredBubbleId(c.block.id);
+              }}
+              onMouseLeave={() => {
+                if (viewMode === 'hover') {
+                  setHoveredBubbleId((cur) => (cur === c.block.id ? null : cur));
+                }
+              }}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelectBlock(page.id, selectedBlockId === c.block.id ? null : c.block.id);
@@ -368,15 +488,16 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
                 height: `${c.bubbleRect.h}px`,
                 zIndex: 15,
               }}
-              className="cursor-pointer rounded"
+              className="cursor-pointer rounded-full"
             />
           ))}
 
-        {/* Thẻ dịch nổi 2 bên lề */}
+        {/* Thẻ dịch nổi 2 bên lề (KHÔNG dây nối — bấm vào sẽ làm sáng bóng thoại gốc tương ứng!) */}
         {inRenderZone &&
           callouts.map((c, idx) => {
-            const isActive = hoveredId === c.block.id || selectedBlockId === c.block.id;
-            const visible = viewMode !== 'hover' || isActive;
+            const isSelected = selectedBlockId === c.block.id;
+            const visible =
+              viewMode !== 'hover' || isSelected || hoveredBubbleId === c.block.id;
             if (!visible) return null;
 
             const showOriginalBlock =
@@ -385,26 +506,24 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
             return (
               <div
                 key={`card-${c.block.id}`}
-                onMouseEnter={() => setHoveredId(c.block.id)}
-                onMouseLeave={() => setHoveredId((cur) => (cur === c.block.id ? null : cur))}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectBlock(page.id, c.block.id);
+                  onSelectBlock(page.id, isSelected ? null : c.block.id);
                 }}
                 style={{
                   position: 'absolute',
                   left: `${c.cardX}px`,
                   top: `${c.cardY}px`,
                   width: `${c.cardWidth}px`,
-                  zIndex: isActive ? 40 : 25 + idx,
+                  zIndex: isSelected ? 40 : 25 + idx,
                   backgroundColor: `rgba(15, 23, 42, ${settings.cardOpacity})`,
                   fontSize: `${settings.cardFontSize}px`,
+                  borderColor: isSelected ? settings.highlightBorderColor : 'rgba(148, 163, 184, 0.35)',
+                  boxShadow: isSelected
+                    ? `0 0 18px ${hexToRgba(settings.highlightBorderColor, 0.4)}`
+                    : '0 8px 24px rgba(0, 0, 0, 0.4)',
                 }}
-                className={`rounded-lg backdrop-blur-md border transition-shadow select-text ${
-                  isActive
-                    ? 'border-sky-400 shadow-[0_0_20px_rgba(56,189,248,0.28)]'
-                    : 'border-slate-500/45 shadow-xl'
-                }`}
+                className="rounded-lg backdrop-blur-md border transition-shadow select-text cursor-pointer"
               >
                 <div
                   onPointerDown={(e) => {
@@ -421,17 +540,26 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
                 >
                   <div className="flex items-center gap-1 text-[10px] font-semibold">
                     <GripHorizontal className="w-3.5 h-3.5 text-slate-500" />
-                    <span className="text-sky-400/90">#{idx + 1}</span>
+                    <span style={{ color: isSelected ? settings.highlightBorderColor : '#38bdf8' }}>
+                      #{idx + 1}
+                    </span>
+                    {c.block.shape === 'bg' && (
+                      <span className="text-[9px] px-1 rounded bg-slate-800 text-slate-400">nền</span>
+                    )}
                   </div>
 
                   <div
                     className="flex items-center gap-0.5"
                     onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
                   >
                     {viewMode !== 'bilingual' && (
                       <button
                         onClick={() =>
-                          setExpandedCardIds((prev) => ({ ...prev, [c.block.id]: !prev[c.block.id] }))
+                          setExpandedCardIds((prev) => ({
+                            ...prev,
+                            [c.block.id]: !prev[c.block.id],
+                          }))
                         }
                         className={`p-1 rounded hover:bg-slate-700/70 ${
                           showOriginalBlock ? 'text-amber-300' : 'text-slate-400 hover:text-white'
@@ -535,7 +663,6 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
     setScrollRootEl(scrollContainerRef.current);
   }, []);
 
-  // Khi người dùng bấm chọn 1 trang ở Sidebar trái -> tự cuộn mượt tới đúng trang đó
   useEffect(() => {
     if (readingLayout !== 'scroll' || !scrollContainerRef.current || scrollRequestToken === 0) return;
     const target = scrollContainerRef.current.querySelector(
@@ -546,6 +673,11 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
     }
   }, [scrollRequestToken, activeIndex, readingLayout]);
 
+  const bgColor = resolveReaderBgColor(settings.readerThemeId, settings.customBgColor);
+  const isLightTheme = Boolean(
+    READER_THEMES.find((t) => t.id === settings.readerThemeId)?.isLight
+  );
+
   const cardWidth = viewMode === 'bilingual' ? 275 : 245;
   const marginGap = 24;
   const sidePadding = cardWidth + marginGap + 24;
@@ -553,15 +685,20 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
 
   if (pages.length === 0) {
     return (
-      <div className="flex-1 bg-zinc-950 flex items-center justify-center p-6">
+      <div
+        className="flex-1 flex items-center justify-center p-6 transition-colors"
+        style={{ backgroundColor: bgColor }}
+      >
         <div className="text-center max-w-md space-y-3">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-3xl">
             📖
           </div>
-          <h2 className="text-xl font-bold text-zinc-100">MangaAI Callout Reader</h2>
-          <p className="text-sm text-zinc-400 leading-relaxed">
-            Mở file <b>.CBZ</b>, <b>.PDF</b> hoặc <b>ảnh truyện</b> để lăn chuột đọc liên tục như Webtoon kèm
-            thẻ dịch song ngữ 2 bên lề &amp; Quét ngữ cảnh nhân vật tự động gán xưng hô chuẩn truyện Nhật!
+          <h2 className={`text-xl font-bold ${isLightTheme ? 'text-zinc-900' : 'text-zinc-100'}`}>
+            MangaAI Callout Reader
+          </h2>
+          <p className={`text-sm leading-relaxed ${isLightTheme ? 'text-zinc-600' : 'text-zinc-400'}`}>
+            Mở file <b>.CBZ</b>, <b>.PDF</b> hoặc <b>ảnh truyện</b> để đọc liên tục như Webtoon kèm thẻ dịch
+            2 bên lề. Bấm vào thẻ dịch để làm sáng đúng bóng thoại gốc, bấm ra ngoài để trang truyện sạch tinh!
           </p>
         </div>
       </div>
@@ -574,9 +711,10 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
   return (
     <div
       ref={scrollContainerRef}
-      className="flex-1 bg-zinc-950 overflow-auto relative"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && pages[activeIndex]) {
+      style={{ backgroundColor: bgColor }}
+      className="flex-1 overflow-auto relative transition-colors"
+      onClick={() => {
+        if (pages[activeIndex]) {
           onSelectBlock(pages[activeIndex].id, null);
         }
       }}
@@ -594,6 +732,7 @@ export const CalloutReader: React.FC<CalloutReaderProps> = ({
             key={page.id}
             page={page}
             forceMountImage={readingLayout === 'single'}
+            isLightTheme={isLightTheme}
             viewMode={viewMode}
             zoom={zoom}
             settings={settings}
