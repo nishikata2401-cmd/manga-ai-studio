@@ -1,27 +1,19 @@
-export interface BoundingBox {
-  x: number; // pixel trên ảnh gốc
-  y: number;
-  width: number;
-  height: number;
-}
+export type ViewMode = 'vi' | 'bilingual' | 'hover';
 
 export interface TextBlock {
   id: string;
-  box: BoundingBox;
-  originalText: string;       // Thoại gốc lưu trong bộ nhớ tạm
-  translatedText: string;     // Thoại đã dịch
-  isBackgroundText: boolean;  // true = chữ đè lên tranh (cần AI vẽ lại nền)
-  bgColor: string;            // Màu nền ước lượng của ô thoại
-  textColor: string;          // Màu chữ
-  strokeColor: string;        // Màu viền chữ (hữu ích cho chữ trên nền tranh)
-  strokeWidth: number;
-  fontFamily: string;
-  fontSize: number;
-  fontWeight: 'normal' | 'bold';
-  fontStyle: 'normal' | 'italic';
-  textAlign: 'left' | 'center' | 'right';
-  lineHeight: number;
-  angle: number;
+  /** Tọa độ chuẩn hóa [ymin, xmin, ymax, xmax] thang 0..1000 của ô thoại gốc */
+  box: [number, number, number, number];
+  /** Thoại gốc (Nhật / Anh / Trung / Hàn) */
+  originalText: string;
+  /** Phiên âm hỗ trợ học (Hiragana / Romaji nếu là tiếng Nhật) */
+  reading: string;
+  /** Bản dịch tiếng Việt */
+  translatedText: string;
+  /** Ghi chú ngắn về từ vựng / ngữ pháp thú vị trong câu */
+  notes: string;
+  /** Độ lệch vị trí (px) nếu người dùng tự nắm chuột kéo thẻ dịch đi chỗ khác */
+  customOffset?: { dx: number; dy: number };
 }
 
 export interface MangaPage {
@@ -30,44 +22,36 @@ export interface MangaPage {
   name: string;
   width: number;
   height: number;
-  /** Hàm tải ảnh gốc dạng lazy (không nạp toàn bộ ngàn trang vào RAM) */
   getOriginalDataUrl: () => Promise<string>;
   getThumbnailDataUrl: () => Promise<string>;
-  /** Dữ liệu sau khi xử lý */
-  cleanedDataUrl?: string;    // Ảnh đã xóa thoại + inpaint
-  renderedDataUrl?: string;   // Ảnh thành phẩm (cleaned + text) để export nhanh
   blocks: TextBlock[];
   status: 'idle' | 'processing' | 'done' | 'error';
   errorMessage?: string;
+  /** Đánh dấu trang này được nạp tự động từ bộ nhớ đã lưu (0 tốn API) */
+  fromCache?: boolean;
 }
 
 export interface AppSettings {
   geminiApiKey: string;
-  geminiModel: string;        // VD: gemini-3.8-flash, gemini-3.5-flash-lite, gemini-4-hydrogen
-  colabUrl: string;           // VD: https://xxxx.trycloudflare.com
+  geminiModel: string;
   sourceLang: string;
   targetLang: string;
-  translationStyle: string;   // Phong cách dịch (truyện tranh tự nhiên, kiếm hiệp, đời thường...)
-  defaultFont: string;
-  autoInpaintBgWithColab: boolean;
+  translationStyle: string;
+  includeStudyNotes: boolean;
+  autoPrefetchNext: boolean;
+  cardFontSize: number;
+  cardOpacity: number;
 }
-
-export const MANGA_FONTS = [
-  { label: 'Patrick Hand (Thoại Manga chuẩn)', value: 'Patrick Hand' },
-  { label: 'Shantell Sans (Nét vẽ tay đẹp)', value: 'Shantell Sans' },
-  { label: 'Mali (Dễ thương / Đời thường)', value: 'Mali' },
-  { label: 'Be Vietnam Pro (Sắc nét / Hộp dẫn)', value: 'Be Vietnam Pro' },
-  { label: 'Comic Neue (Comic cổ điển)', value: 'Comic Neue' },
-  { label: 'Bangers (Hét lớn / SFX)', value: 'Bangers' },
-];
 
 export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
-  geminiModel: 'gemini-3.8-flash',
-  colabUrl: '',
-  sourceLang: 'Tự động phát hiện (Nhật / Trung / Hàn / Anh)',
+  geminiModel: 'gemini-4-hydrogen',
+  sourceLang: 'Tự động phát hiện (Nhật / Anh / Trung / Hàn)',
   targetLang: 'Tiếng Việt',
-  translationStyle: 'Tự nhiên như truyện tranh xuất bản, xưng hô phù hợp ngữ cảnh nhân vật, câu ngắn gọn vừa khung thoại.',
-  defaultFont: 'Patrick Hand',
-  autoInpaintBgWithColab: true,
+  translationStyle:
+    'Tự nhiên như truyện tranh xuất bản, giữ đúng tính cách và đại từ xưng hô nhân vật, câu gọn dễ đọc.',
+  includeStudyNotes: true,
+  autoPrefetchNext: false,
+  cardFontSize: 13,
+  cardOpacity: 0.92,
 };
