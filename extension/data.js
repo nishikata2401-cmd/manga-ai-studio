@@ -96,6 +96,8 @@ export const DEFAULT_CUSTOM_RULES =
 
 export const DEFAULT_SETTINGS = {
   geminiApiKey: '',
+  geminiApiKeys: [],
+  activeApiKeyIndex: 0,
   geminiModel: 'gemini-4-hydrogen',
   genre: 'general',
   targetLang: 'Tiếng Việt',
