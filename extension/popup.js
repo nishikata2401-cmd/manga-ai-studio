@@ -363,6 +363,11 @@ async function init() {
   $('inpNewKeys').onblur = flushNewKeysInput;
 
   $('btnToggleHud').onclick = async () => {
+    $('btnOpenCbzReader').onclick = () => {
+    flushNewKeysInput();
+    chrome.tabs.create({ url: chrome.runtime.getURL('reader.html') });
+    window.close();
+  };
     flushNewKeysInput();
     await sendToActiveTab({ type: 'TOGGLE_HUD' });
     window.close();
