@@ -36,7 +36,7 @@ import {
   ViewMode,
 } from './types/manga';
 import { loadMangaFiles } from './services/fileLoader';
-import { translateMangaPageWithGemini } from './services/geminiService';
+import { getAllApiKeys, translateMangaPageWithGemini } from './services/geminiService';
 import {
   clearBookCache,
   computeBookIdentity,
@@ -62,10 +62,16 @@ function loadSavedSettings(): AppSettings {
       localStorage.getItem(SETTINGS_STORAGE_KEY) ||
       localStorage.getItem('manga_ai_callout_settings_v2');
     if (raw) {
-      const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      const parsed: AppSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
       if (parsed.geminiModel?.startsWith('gemini-2')) {
         parsed.geminiModel = 'gemini-4-hydrogen';
       }
+      // Tự động chuyển đổi nếu trước đó người dùng chỉ có 1 key đơn
+      const keys = getAllApiKeys(parsed);
+      parsed.geminiApiKeys = keys;
+      parsed.activeApiKeyIndex =
+        keys.length > 0 ? Math.min(parsed.activeApiKeyIndex || 0, keys.length - 1) : 0;
+      parsed.geminiApiKey = keys[parsed.activeApiKeyIndex] || '';
       return parsed;
     }
   } catch {
@@ -113,6 +119,8 @@ export default function App() {
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
 
+  const hasApiKeys = getAllApiKeys(settings).length > 0;
+
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
@@ -130,11 +138,23 @@ export default function App() {
     setScrollRequestToken((t) => t + 1);
   }, []);
 
+  const handleKeyAutoSwitched = useCallback((newIdx: number, total: number, masked: string) => {
+    setSettings((prev) => {
+      const keys = getAllApiKeys(prev);
+      return {
+        ...prev,
+        activeApiKeyIndex: newIdx,
+        geminiApiKey: keys[newIdx] || prev.geminiApiKey,
+      };
+    });
+    setStatusMsg(`Key cũ lỗi → đã tự động chuyển sang Key #${newIdx + 1}/${total} (${masked})!`);
+  }, []);
+
   const translatePage = useCallback(
     async (page: MangaPage, silent = false) => {
-      if (!settings.geminiApiKey.trim()) {
+      if (getAllApiKeys(settings).length === 0) {
         if (!silent) setSettingsOpen(true);
-        throw new Error('Vui lòng nhập Gemini API Key.');
+        throw new Error('Vui lòng thêm ít nhất 1 Gemini API Key.');
       }
 
       updatePageById(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
@@ -152,7 +172,8 @@ export default function App() {
           origUrl,
           settings,
           prevContext,
-          storyContext
+          storyContext,
+          handleKeyAutoSwitched
         );
 
         updatePageById(page.id, (p) => ({
@@ -177,11 +198,11 @@ export default function App() {
         throw err;
       }
     },
-    [settings, bookInfo, storyContext, updatePageById]
+    [settings, bookInfo, storyContext, updatePageById, handleKeyAutoSwitched]
   );
 
   useEffect(() => {
-    if (!settings.autoPrefetchNext || !settings.geminiApiKey.trim() || batchRunning) return;
+    if (!settings.autoPrefetchNext || !hasApiKeys || batchRunning) return;
     const nextPage = pages[activeIndex + 1];
     if (!nextPage || nextPage.status !== 'idle' || nextPage.blocks.length > 0) return;
     if (prefetchingIdsRef.current.has(nextPage.id)) return;
@@ -192,7 +213,7 @@ export default function App() {
       .finally(() => {
         prefetchingIdsRef.current.delete(nextPage.id);
       });
-  }, [activeIndex, pages, settings.autoPrefetchNext, settings.geminiApiKey, batchRunning, translatePage]);
+  }, [activeIndex, pages, settings.autoPrefetchNext, hasApiKeys, batchRunning, translatePage]);
 
   useEffect(() => {
     const isTyping = (target: EventTarget | null) => {
@@ -307,7 +328,7 @@ export default function App() {
 
   const handleBatchTranslate = async () => {
     if (!pages.length || isBusy) return;
-    if (!settings.geminiApiKey.trim()) {
+    if (!hasApiKeys) {
       setSettingsOpen(true);
       return;
     }
@@ -492,7 +513,6 @@ export default function App() {
             <FolderOpen className="w-4 h-4 text-sky-400" /> Mở
           </button>
 
-          {/* Chọn nhanh Thể loại truyện */}
           <select
             value={settings.genre}
             onChange={(e) => setSettings({ ...settings, genre: e.target.value as MangaGenreId })}
@@ -684,7 +704,7 @@ export default function App() {
           <button
             onClick={() => setSettingsOpen(true)}
             className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
-              settings.geminiApiKey
+              hasApiKeys
                 ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
                 : 'bg-amber-500 text-zinc-950 animate-pulse'
             }`}
@@ -694,7 +714,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Thanh chọn nhanh Màu nền thả xuống ngay dưới Header */}
+      {/* Thanh chọn nhanh Màu nền */}
       {themeMenuOpen && (
         <div className="bg-zinc-900/95 border-b border-zinc-800 px-4 py-2 flex flex-wrap items-center gap-2 text-xs shrink-0 z-20">
           <span className="text-zinc-400 font-semibold mr-1">Màu nền:</span>
