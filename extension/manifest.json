@@ -1,13 +1,19 @@
 {
   "manifest_version": 3,
   "name": "MangaAI Callout Translator (Private)",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Dịch truyện tranh song ngữ dạng thẻ nổi 2 bên lề trên mọi trang web bằng Gemini API.",
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
   "permissions": [
     "storage",
     "unlimitedStorage",
     "activeTab",
-    "scripting"
+    "scripting",
+    "declarativeNetRequest"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -18,8 +24,19 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "MangaAI Translator (Alt+M)"
+    "default_title": "MangaAI Translator (Alt+M)",
+    "default_icon": {
+      "16": "icon.png",
+      "48": "icon.png",
+      "128": "icon.png"
+    }
   },
+  "web_accessible_resources": [
+    {
+      "resources": ["icon.png"],
+      "matches": ["<all_urls>"]
+    }
+  ],
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
