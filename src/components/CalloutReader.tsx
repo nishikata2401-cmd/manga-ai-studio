@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -210,6 +210,8 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   const [hoveredBubbleId, setHoveredBubbleId] = useState<string | null>(null);
   const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [measuredHeights, setMeasuredHeights] = useState<Record<string, number>>({});
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const dragRef = useRef<{
     blockId: string;
@@ -298,6 +300,54 @@ const MangaPageCalloutItem: React.FC<SinglePageStageProps> = ({
   );
 
   const callouts: ComputedCallout[] = useMemo(() => {
+    if (!inRenderZone || page.blocks.length === 0) return [];
+    return computeCalloutLayout(
+      page.blocks,
+      displayWidth,
+      displayHeight,
+      cardWidth,
+      marginGap,
+      viewMode,
+      settings.cardFontSize,
+      measuredHeights
+    );
+  }, [
+    inRenderZone,
+    page.blocks,
+    displayWidth,
+    displayHeight,
+    cardWidth,
+    marginGap,
+    viewMode,
+    settings.cardFontSize,
+    measuredHeights,
+  ]);
+
+  // Đo chính xác chiều cao DOM thật của từng thẻ dịch sau khi render để không bao giờ chồng đè nhau!
+  useLayoutEffect(() => {
+    if (!inRenderZone || page.blocks.length === 0) return;
+    let changed = false;
+    const next: Record<string, number> = { ...measuredHeights };
+    for (const [id, el] of cardRefs.current.entries()) {
+      const h = Math.ceil(el.offsetHeight);
+      if (h > 0 && Math.abs((next[id] || 0) - h) > 2) {
+        next[id] = h;
+        changed = true;
+      }
+    }
+    if (changed) setMeasuredHeights(next);
+  }, [inRenderZone, page.blocks, viewMode, settings.cardFontSize, expandedCardIds, displayWidth]);
+
+  // Nếu trang cực kỳ dày đặc thoại làm thẻ tràn xuống dưới mép ảnh -> tự động thêm khoảng trống đáy để không đè sang trang sau!
+  const extraBottomMargin = useMemo(() => {
+    let maxBottom = displayHeight;
+    for (const c of callouts) {
+      const h = measuredHeights[c.block.id] || c.estimatedHeight || 70;
+      const bottom = c.cardY + h;
+      if (bottom > maxBottom) maxBottom = bottom;
+    }
+    return Math.max(0, Math.ceil(maxBottom - displayHeight));
+  }, [callouts, measuredHeights, displayHeight]); => {
     if (!inRenderZone || page.blocks.length === 0) return [];
     return computeCalloutLayout(
       page.blocks,
