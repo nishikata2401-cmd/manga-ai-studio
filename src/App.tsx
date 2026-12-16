@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
-  Download,
   Eye,
   EyeOff,
   FileText,
@@ -12,10 +11,12 @@ import {
   Languages,
   Layers,
   Loader2,
+  Palette,
   PanelLeft,
   PanelRight,
   Play,
   Rows3,
+  Save,
   Settings,
   Square,
   Trash2,
@@ -24,6 +25,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { MANGA_GENRES, MangaGenreId, READER_THEMES } from './data/mangaGenres';
 import {
   AppSettings,
   DEFAULT_SETTINGS,
@@ -39,7 +41,6 @@ import {
   clearBookCache,
   computeBookIdentity,
   deleteBookContextFromCache,
-  exportTranslationJson,
   loadBookCache,
   parseTranslationJson,
   saveAllPagesToCache,
@@ -51,12 +52,15 @@ import { CalloutReader } from './components/CalloutReader';
 import { StudyPanel } from './components/StudyPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { ContextModal } from './components/ContextModal';
+import { ExportModal } from './components/ExportModal';
 
-const SETTINGS_STORAGE_KEY = 'manga_ai_callout_settings_v2';
+const SETTINGS_STORAGE_KEY = 'manga_ai_callout_settings_v3';
 
 function loadSavedSettings(): AppSettings {
   try {
-    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(SETTINGS_STORAGE_KEY) ||
+      localStorage.getItem('manga_ai_callout_settings_v2');
     if (raw) {
       const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
       if (parsed.geminiModel?.startsWith('gemini-2')) {
@@ -74,6 +78,8 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(loadSavedSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [contextModalOpen, setContextModalOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
   const [bookInfo, setBookInfo] = useState<{ bookKey: string; bookTitle: string }>({
     bookKey: '',
@@ -83,13 +89,11 @@ export default function App() {
   const [activeIndex, setActiveIndex] = useState(0);
   const [scrollRequestToken, setScrollRequestToken] = useState(0);
 
-  // Mặc định Cuộn dọc liên tục như Webtoon
   const [readingLayout, setReadingLayout] = useState<ReadingLayout>('scroll');
   const [viewMode, setViewMode] = useState<ViewMode>('vi');
   const [zoom, setZoom] = useState(1);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
 
-  // Ngữ cảnh: tách biệt rõ Lưu tạm (chỉ trong RAM, thoát là mất) vs Đã lưu vĩnh viễn (IndexedDB)
   const [storyContext, setStoryContext] = useState<StoryContext | null>(null);
   const [contextSavedPermanently, setContextSavedPermanently] = useState(false);
 
@@ -126,7 +130,6 @@ export default function App() {
     setScrollRequestToken((t) => t + 1);
   }, []);
 
-  // Dịch 1 trang siêu tốc + áp dụng Ngữ cảnh & bảng xưng hô + lưu cache vĩnh viễn
   const translatePage = useCallback(
     async (page: MangaPage, silent = false) => {
       if (!settings.geminiApiKey.trim()) {
@@ -177,7 +180,6 @@ export default function App() {
     [settings, bookInfo, storyContext, updatePageById]
   );
 
-  // Tự động dịch ngầm trang kế tiếp khi bật Auto-Prefetch
   useEffect(() => {
     if (!settings.autoPrefetchNext || !settings.geminiApiKey.trim() || batchRunning) return;
     const nextPage = pages[activeIndex + 1];
@@ -192,7 +194,6 @@ export default function App() {
       });
   }, [activeIndex, pages, settings.autoPrefetchNext, settings.geminiApiKey, batchRunning, translatePage]);
 
-  // Phím tắt
   useEffect(() => {
     const isTyping = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
@@ -202,11 +203,14 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || contextModalOpen || settingsOpen) return;
+      if (isTyping(e.target) || contextModalOpen || settingsOpen || exportModalOpen) return;
       if (e.code === 'ArrowRight' && pages.length > 0) {
         jumpToPage(Math.min(pages.length - 1, activeIndex + 1));
       } else if (e.code === 'ArrowLeft' && pages.length > 0) {
         jumpToPage(Math.max(0, activeIndex - 1));
+      } else if (e.code === 'Escape') {
+        setSelectedBlockId(null);
+        setThemeMenuOpen(false);
       } else if (e.key === '1') {
         setViewMode('vi');
       } else if (e.key === '2') {
@@ -223,9 +227,18 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pages.length, activeIndex, activePage, isBusy, contextModalOpen, settingsOpen, jumpToPage, translatePage]);
+  }, [
+    pages.length,
+    activeIndex,
+    activePage,
+    isBusy,
+    contextModalOpen,
+    settingsOpen,
+    exportModalOpen,
+    jumpToPage,
+    translatePage,
+  ]);
 
-  // Mở truyện + tự động khôi phục cả Bản dịch lẫn Ngữ cảnh đã lưu vĩnh viễn
   const handleOpenFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -253,7 +266,6 @@ export default function App() {
       setScrollRequestToken((t) => t + 1);
       setSelectedBlockId(null);
 
-      // Khôi phục ngữ cảnh nếu bộ truyện này đã từng bấm Lưu vĩnh viễn (nếu không thì xóa ngữ cảnh tạm của truyện cũ)
       if (cached?.storyContext) {
         setStoryContext(cached.storyContext);
         setContextSavedPermanently(true);
@@ -293,7 +305,6 @@ export default function App() {
     [isBusy, translatePage]
   );
 
-  // Dịch hàng loạt song song 2 trang/lượt để tăng tốc gấp đôi + bỏ qua trang đã lưu
   const handleBatchTranslate = async () => {
     if (!pages.length || isBusy) return;
     if (!settings.geminiApiKey.trim()) {
@@ -413,9 +424,9 @@ export default function App() {
       if (bookInfo.bookKey) {
         await saveAllPagesToCache(bookInfo.bookKey, bookInfo.bookTitle, updatedPages, record.storyContext);
       }
-      setStatusMsg(`Đã nhập bản dịch cho ${matched} trang${record.storyContext ? ' + Ngữ cảnh' : ''}.`);
+      setStatusMsg(`Đã nạp bản dịch cho ${matched} trang${record.storyContext ? ' + Ngữ cảnh' : ''}.`);
     } catch (err) {
-      setStatusMsg(`Lỗi nhập file dịch: ${err instanceof Error ? err.message : String(err)}`);
+      setStatusMsg(`Lỗi nạp file dịch: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       e.target.value = '';
     }
@@ -453,8 +464,8 @@ export default function App() {
       />
 
       {/* Thanh công cụ trên cùng */}
-      <header className="py-2 bg-zinc-900 border-b border-zinc-800 px-3 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
-        {/* Trái: Mở truyện + Ngữ cảnh + Dịch */}
+      <header className="py-2 bg-zinc-900 border-b border-zinc-800 px-3 flex items-center justify-between gap-2 shrink-0 overflow-x-auto relative z-30">
+        {/* Trái: Mở truyện + Thể loại + Ngữ cảnh + Dịch */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => setShowSidebar((s) => !s)}
@@ -468,9 +479,9 @@ export default function App() {
             <PanelLeft className="w-4 h-4" />
           </button>
 
-          <div className="flex items-center gap-1.5 pr-2 border-r border-zinc-800">
-            <Layers className="w-5 h-5 text-sky-400" />
-            <span className="font-bold text-sm hidden xl:inline">MangaAI</span>
+          <div className="flex items-center gap-1 pr-1.5 border-r border-zinc-800">
+            <Layers className="w-4 h-4 text-sky-400" />
+            <span className="font-bold text-xs hidden 2xl:inline">MangaAI</span>
           </div>
 
           <button
@@ -478,37 +489,46 @@ export default function App() {
             disabled={isBusy}
             className="px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-xs font-medium flex items-center gap-1.5"
           >
-            <FolderOpen className="w-4 h-4 text-sky-400" /> Mở truyện
+            <FolderOpen className="w-4 h-4 text-sky-400" /> Mở
           </button>
 
-          {/* Nút Quét Ngữ Cảnh */}
+          {/* Chọn nhanh Thể loại truyện */}
+          <select
+            value={settings.genre}
+            onChange={(e) => setSettings({ ...settings, genre: e.target.value as MangaGenreId })}
+            className={`px-2 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer focus:outline-none ${
+              settings.genre === 'hentai'
+                ? 'bg-pink-950/60 border-pink-500/50 text-pink-200'
+                : 'bg-zinc-950 border-zinc-700 text-amber-200'
+            }`}
+            title="Chọn thể loại truyện để AI dịch đúng sắc thái & xưng hô"
+          >
+            {MANGA_GENRES.map((g) => (
+              <option key={g.id} value={g.id} className="bg-zinc-900 text-zinc-100">
+                {g.shortLabel}
+              </option>
+            ))}
+          </select>
+
           <button
             onClick={() => setContextModalOpen(true)}
             disabled={pages.length === 0}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition disabled:opacity-40 ${
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 border transition disabled:opacity-40 ${
               storyContext
                 ? contextSavedPermanently
-                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
-                  : 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                 : 'bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700'
             }`}
-            title="Quét ngữ cảnh cốt truyện, nhân vật & bảng xưng hô truyện Nhật"
+            title="Quét ngữ cảnh cốt truyện, nhân vật & bảng xưng hô"
           >
-            <BookMarked className="w-3.5 h-3.5" />
-            Ngữ cảnh
-            {storyContext && (
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  contextSavedPermanently ? 'bg-emerald-400' : 'bg-amber-400'
-                }`}
-              />
-            )}
+            <BookMarked className="w-3.5 h-3.5" /> Ngữ cảnh
           </button>
 
           <button
             onClick={() => activePage && void handleTranslateOne(activePage)}
             disabled={!activePage || isBusy}
-            className="px-3 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-40 rounded-lg text-xs font-semibold flex items-center gap-1.5 text-white shadow"
+            className="px-2.5 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-40 rounded-lg text-xs font-semibold flex items-center gap-1 text-white shadow"
             title="Dịch trang hiện tại (Phím T)"
           >
             {isBusy && !batchRunning ? (
@@ -516,14 +536,14 @@ export default function App() {
             ) : (
               <Wand2 className="w-3.5 h-3.5" />
             )}
-            Dịch trang
+            Dịch
           </button>
 
           {!batchRunning ? (
             <button
               onClick={handleBatchTranslate}
               disabled={!activePage || isBusy}
-              className="px-2.5 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 disabled:opacity-40 rounded-lg text-xs font-medium text-emerald-300 flex items-center gap-1"
+              className="px-2 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 disabled:opacity-40 rounded-lg text-xs font-medium text-emerald-300 flex items-center gap-1"
             >
               <Play className="w-3.5 h-3.5" /> Hàng loạt
             </button>
@@ -532,14 +552,14 @@ export default function App() {
               onClick={() => {
                 batchStopRef.current = true;
               }}
-              className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-500 rounded-lg text-xs font-semibold text-white flex items-center gap-1"
+              className="px-2 py-1.5 bg-rose-600 hover:bg-rose-500 rounded-lg text-xs font-semibold text-white flex items-center gap-1"
             >
               <Square className="w-3.5 h-3.5" /> Dừng
             </button>
           )}
         </div>
 
-        {/* Giữa: 3 chế độ hiển thị + Kiểu cuộn Webtoon/Từng trang + Zoom */}
+        {/* Giữa: 3 chế độ hiển thị + Cuộn dọc / Từng trang + Zoom */}
         <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex bg-zinc-950 rounded-lg p-0.5 border border-zinc-800 text-xs">
             <button
@@ -569,29 +589,24 @@ export default function App() {
                   ? 'bg-emerald-600 text-white font-semibold'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
-              title="Luyện đọc — rê chuột mới hiện dịch (Phím 3)"
+              title="Luyện đọc — rê chuột vào bóng thoại mới hiện dịch (Phím 3)"
             >
               <EyeOff className="w-3.5 h-3.5" /> Luyện đọc
             </button>
           </div>
 
-          {/* Chuyển đổi Cuộn dọc Webtoon <-> Từng trang */}
           <button
             onClick={() => setReadingLayout((m) => (m === 'scroll' ? 'single' : 'scroll'))}
             className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-xs flex items-center gap-1 text-zinc-200 border border-zinc-700"
-            title={
-              readingLayout === 'scroll'
-                ? 'Đang ở chế độ Cuộn dọc liên tục như Webtoon (Bấm để chuyển Từng trang)'
-                : 'Đang ở chế độ Từng trang (Bấm để chuyển Cuộn dọc Webtoon)'
-            }
+            title="Đổi chế độ Cuộn dọc Webtoon / Từng trang"
           >
             {readingLayout === 'scroll' ? (
               <>
-                <Rows3 className="w-3.5 h-3.5 text-sky-400" /> Cuộn dọc
+                <Rows3 className="w-3.5 h-3.5 text-sky-400" /> Dọc
               </>
             ) : (
               <>
-                <FileText className="w-3.5 h-3.5 text-amber-400" /> Từng trang
+                <FileText className="w-3.5 h-3.5 text-amber-400" /> Trang
               </>
             )}
           </button>
@@ -613,26 +628,38 @@ export default function App() {
           </div>
         </div>
 
-        {/* Phải: Xuất/Nhập dịch, Bảng học tập, Cài đặt */}
+        {/* Phải: Đổi màu nền nhanh, Lưu & Xuất file, Nạp dịch, Bảng học tập, Cài đặt */}
         <div className="flex items-center gap-1 shrink-0">
           <button
-            onClick={() =>
-              exportTranslationJson(bookInfo.bookKey, bookInfo.bookTitle, pages, storyContext)
-            }
-            disabled={translatedCount === 0 && !storyContext}
-            className="p-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 rounded-lg text-emerald-400"
-            title="Xuất file sao lưu bản dịch & ngữ cảnh (.manga-trans.json)"
+            onClick={() => setThemeMenuOpen((o) => !o)}
+            className={`p-1.5 rounded-lg border ${
+              themeMenuOpen
+                ? 'bg-sky-600 border-sky-500 text-white'
+                : 'bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700'
+            }`}
+            title="Đổi màu nền đọc truyện"
           >
-            <Download className="w-4 h-4" />
+            <Palette className="w-4 h-4" />
           </button>
+
+          <button
+            onClick={() => setExportModalOpen(true)}
+            disabled={pages.length === 0}
+            className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 rounded-lg text-xs font-semibold text-white flex items-center gap-1 shadow"
+            title="Lưu & Xuất file vào C:\Users\Admin\Downloads\Manga\Translated\<A>"
+          >
+            <Save className="w-3.5 h-3.5" /> Lưu / Xuất
+          </button>
+
           <button
             onClick={() => importJsonRef.current?.click()}
             disabled={pages.length === 0}
             className="p-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 rounded-lg text-sky-400"
-            title="Nạp file bản dịch & ngữ cảnh (.manga-trans.json)"
+            title="Nạp file bản dịch (.manga-trans.json)"
           >
             <Upload className="w-4 h-4" />
           </button>
+
           <button
             onClick={handleClearBookCache}
             disabled={translatedCount === 0 && !storyContext}
@@ -656,16 +683,51 @@ export default function App() {
 
           <button
             onClick={() => setSettingsOpen(true)}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
               settings.geminiApiKey
                 ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
                 : 'bg-amber-500 text-zinc-950 animate-pulse'
             }`}
           >
-            <Settings className="w-4 h-4" /> API
+            <Settings className="w-4 h-4" /> Cài đặt
           </button>
         </div>
       </header>
+
+      {/* Thanh chọn nhanh Màu nền thả xuống ngay dưới Header */}
+      {themeMenuOpen && (
+        <div className="bg-zinc-900/95 border-b border-zinc-800 px-4 py-2 flex flex-wrap items-center gap-2 text-xs shrink-0 z-20">
+          <span className="text-zinc-400 font-semibold mr-1">Màu nền:</span>
+          {READER_THEMES.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setSettings({ ...settings, readerThemeId: t.id })}
+              className={`px-2.5 py-1 rounded-full border flex items-center gap-1.5 transition ${
+                settings.readerThemeId === t.id
+                  ? 'border-sky-400 bg-sky-500/20 text-white font-semibold'
+                  : 'border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-zinc-500'
+              }`}
+            >
+              <span
+                className="w-3 h-3 rounded-full border border-white/30"
+                style={{ backgroundColor: t.swatch }}
+              />
+              {t.label}
+            </button>
+          ))}
+          <label className="px-2.5 py-1 rounded-full border border-zinc-700 bg-zinc-950 text-zinc-300 flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="color"
+              value={settings.customBgColor}
+              onChange={(e) =>
+                setSettings({ ...settings, readerThemeId: 'custom', customBgColor: e.target.value })
+              }
+              className="w-3.5 h-3.5 rounded bg-transparent cursor-pointer"
+            />
+            Tự chọn
+          </label>
+        </div>
+      )}
 
       {/* Khu vực đọc chính */}
       <div className="flex-1 flex min-h-0">
@@ -737,7 +799,7 @@ export default function App() {
             </div>
           )}
           <span className="hidden lg:inline text-[11px] text-zinc-500">
-            <b>T</b>: Dịch | <b>1/2/3</b>: Việt / Song ngữ / Luyện đọc | <b>←/→</b>: Chuyển trang
+            <b>T</b>: Dịch | <b>1/2/3</b>: Việt / Song ngữ / Luyện đọc | <b>Esc</b>: Bỏ chọn khung
           </span>
         </div>
       </footer>
@@ -773,6 +835,17 @@ export default function App() {
           setStatusMsg('Đã xóa Ngữ cảnh.');
         }}
         onClose={() => setContextModalOpen(false)}
+      />
+
+      <ExportModal
+        open={exportModalOpen}
+        bookKey={bookInfo.bookKey}
+        bookTitle={bookInfo.bookTitle}
+        pages={pages}
+        storyContext={storyContext}
+        viewMode={viewMode}
+        settings={settings}
+        onClose={() => setExportModalOpen(false)}
       />
     </div>
   );
