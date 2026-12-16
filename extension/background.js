@@ -1,0 +1,504 @@
+import {
+  DEFAULT_CUSTOM_RULES,
+  DEFAULT_SETTINGS,
+  getGenrePreset,
+  getRelationshipPresetById,
+  JP_RELATIONSHIP_PRESETS,
+  MANGA_GENRES,
+  stripMarkdownArtifacts,
+} from './data.js';
+
+const KEY_SETTINGS = 'mangaai_settings';
+const KEY_AUTO_DOMAINS = 'mangaai_auto_domains';
+const PREFIX_IMG = 'img::';
+const PREFIX_CTX = 'ctx::';
+
+const SAFETY_OFF = [
+  { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'OFF' },
+  { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'OFF' },
+  { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'OFF' },
+  { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'OFF' },
+];
+
+const SAFETY_BLOCK_NONE = [
+  { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+];
+
+async function getSettings() {
+  const res = await chrome.storage.local.get(KEY_SETTINGS);
+  return { ...DEFAULT_SETTINGS, ...(res[KEY_SETTINGS] || {}) };
+}
+
+async function getAutoDomains() {
+  const res = await chrome.storage.local.get(KEY_AUTO_DOMAINS);
+  return Array.isArray(res[KEY_AUTO_DOMAINS]) ? res[KEY_AUTO_DOMAINS] : [];
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** Tải ảnh vượt CORS từ bất kỳ URL nào và nén xuống JPEG chuẩn tốc độ cao bằng OffscreenCanvas */
+async function fetchAndCompressImage(imageUrl, maxDim = 1280, quality = 0.8) {
+  const res = await fetch(imageUrl, { credentials: 'include' });
+  if (!res.ok) throw new Error(`Không tải được ảnh (${res.status}).`);
+  const blob = await res.blob();
+
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const longest = Math.max(bitmap.width, bitmap.height);
+    const scale = longest > maxDim ? maxDim / longest : 1;
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+
+    const outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    const buf = await outBlob.arrayBuffer();
+    return { mimeType: 'image/jpeg', base64: arrayBufferToBase64(buf) };
+  } catch {
+    const buf = await blob.arrayBuffer();
+    return { mimeType: blob.type || 'image/jpeg', base64: arrayBufferToBase64(buf) };
+  }
+}
+
+async function prepareImagePart(payload, maxDim = 1280, quality = 0.8) {
+  if (payload.imageDataUrl) {
+    const match = payload.imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (match) return { mime_type: match[1], data: match[2] };
+  }
+  if (payload.imageUrl) {
+    const { mimeType, base64 } = await fetchAndCompressImage(payload.imageUrl, maxDim, quality);
+    return { mime_type: mimeType, data: base64 };
+  }
+  throw new Error('Không tìm thấy dữ liệu ảnh.');
+}
+
+async function callGeminiRaw(apiKey, model, parts, options = {}) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const makePayload = (useThinking, useOff) => {
+    const generationConfig = {
+      temperature: options.temperature ?? 0.25,
+      responseMimeType: 'application/json',
+      maxOutputTokens: options.maxOutputTokens ?? 4096,
+    };
+    if (useThinking && options.fastMode) {
+      const lower = model.toLowerCase();
+      if (lower.includes('gemini-3') || lower.includes('gemini-4')) {
+        generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+      }
+    }
+    return {
+      contents: [{ parts }],
+      safetySettings: useOff ? SAFETY_OFF : SAFETY_BLOCK_NONE,
+      generationConfig,
+    };
+  };
+
+  let res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(makePayload(true, true)),
+  });
+
+  if (res.status === 400) {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(makePayload(false, false)),
+    });
+  }
+
+  if (!res.ok) {
+    const errText = await res.text();
+    if (res.status === 429) throw new Error('Hết hạn mức API tạm thời (429). Đợi vài giây hoặc đổi model.');
+    if (res.status === 404) throw new Error(`Model "${model}" không tồn tại. Bấm "Lấy model" trong Popup.`);
+    throw new Error(`Lỗi Gemini (${res.status}): ${errText.slice(0, 220)}`);
+  }
+
+  const data = await res.json();
+  if (data?.promptFeedback?.blockReason) {
+    throw new Error(`Bị bộ lọc Google chặn (${data.promptFeedback.blockReason}). Thử đổi model khác.`);
+  }
+  const cand = data?.candidates?.[0];
+  if (!cand?.content?.parts?.length) {
+    throw new Error(`Không có nội dung trả về (${cand?.finishReason || 'BLOCKED'}). Thử đổi model khác.`);
+  }
+  return cand.content.parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('')
+    .trim();
+}
+
+function parseJsonSafely(raw, expectArray) {
+  const cleaned = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const open = expectArray ? '[' : '{';
+    const close = expectArray ? ']' : '}';
+    const s = cleaned.indexOf(open);
+    const e = cleaned.lastIndexOf(close);
+    if (s !== -1 && e > s) return JSON.parse(cleaned.slice(s, e + 1));
+    throw new Error('JSON từ AI bị lỗi cú pháp. Hãy thử dịch lại.');
+  }
+}
+
+function buildContextPromptBlock(settings, ctx) {
+  const genre = getGenrePreset(settings.genre);
+  const customRule = ctx?.customRules?.trim() || DEFAULT_CUSTOM_RULES;
+
+  const pronounRule = settings.strictNoMayTao
+    ? `LUẬT SỐ 0 — CẤM TUYỆT ĐỐI "MÀY / TAO" GIỮA NAM VÀ NỮ:
+- KHÔNG BAO GIỜ dùng "mày" hoặc "tao" giữa Nam và Nữ (kể cả khi cãi nhau hay cảnh 18+).
+- Quy đổi đại từ Nhật khi Nam ↔ Nữ:
+  + 俺 / 僕 (Nam nói với Nữ) => "anh", "tôi", hoặc "tớ" (CẤM "tao").
+  + お前 / あんた / 君 / てめえ (Nam gọi Nữ) => "em", "cậu", hoặc "cô" (CẤM "mày").
+  + 私 / あたし (Nữ nói với Nam) => "em", "tôi", "tớ", hoặc "mình" (CẤM "tao").
+  + あんた / お前 / あなた (Nữ gọi Nam) => "anh", "cậu", hoặc "ông" (CẤM "mày").
+- Khi không rõ giới tính người nghe, MẶC ĐỊNH dùng "tôi - cậu" hoặc "anh - em".
+- Bổ sung: ${customRule}`
+    : `QUY TẮC XƯNG HÔ: ${customRule}`;
+
+  let storySection = '';
+  if (ctx) {
+    const chars = (ctx.characters || []).map((c) => `- ${c.name} (${c.gender}): ${c.role}`).join('\n');
+    const rels = (ctx.relationships || [])
+      .map(
+        (r) =>
+          `- ${r.charA} <-> ${r.charB}: ${r.charA} xưng "${r.aSelf}" gọi "${r.aCallsB}" | ${r.charB} xưng "${r.bSelf}" gọi "${r.bCallsA}" (${r.tone})`
+      )
+      .join('\n');
+    const gloss = (ctx.glossary || [])
+      .filter((g) => g.term && g.translation)
+      .map((g) => `- ${g.term} => ${g.translation}`)
+      .join('\n');
+    storySection = `\n=== NGỮ CẢNH TRUYỆN ===\nTóm tắt: ${ctx.summary || ''}\n${
+      chars ? `Nhân vật:\n${chars}\n` : ''
+    }${rels ? `Bảng xưng hô:\n${rels}\n` : ''}${gloss ? `Thuật ngữ:\n${gloss}\n` : ''}`;
+  }
+
+  return `\n=== THỂ LOẠI: ${genre.label.toUpperCase()} ===\n${genre.promptGuide}\n\n${pronounRule}\n${storySection}`;
+}
+
+async function handleTranslateImage(msg) {
+  const settings = await getSettings();
+  if (!settings.geminiApiKey.trim()) {
+    throw new Error('Chưa nhập Gemini API Key! Hãy bấm vào biểu tượng Extension trên thanh Chrome để cài đặt.');
+  }
+
+  const inlineData = await prepareImagePart(msg, 1280, 0.8);
+  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
+  const ctxBlock = buildContextPromptBlock(settings, msg.storyContext || null);
+  const prevBlock =
+    msg.prevContextLines?.length > 0
+      ? `\nThoại trang trước để giữ mạch:\n${msg.prevContextLines.slice(-5).join('\n')}\n`
+      : '';
+
+  const studyFields = settings.includeStudyNotes
+    ? `"r":"hiragana/pinyin (trống nếu tiếng Anh)","n":"ghi chú ngắn (trống nếu đơn giản)"`
+    : `"r":"","n":""`;
+
+  const prompt = `Bạn là hệ thống OCR và dịch giả văn học truyện tranh chuyên nghiệp sang ${settings.targetLang}.
+Đọc hình ảnh trang truyện, quan sát giới tính và biểu cảm nhân vật để chọn xưng hô chuẩn nhất, quét toàn bộ bóng thoại, hộp dẫn chuyện và chữ nền có nghĩa.
+${ctxBlock}${prevBlock}
+Trả về MẢNG JSON gọn:
+[{"b":[ymin,xmin,ymax,xmax],"s":"oval|cloud|spiky|rect|bg","o":"chữ gốc","t":"dịch ${settings.targetLang}",${studyFields}}]
+
+Quy tắc:
+1. "b": tọa độ [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát bóng thoại (hoặc ôm sát chữ nếu là thoại nền). Gom các dòng cùng 1 ô thoại thành 1 phần tử.
+2. "s": "oval" (bóng thoại tròn/bầu dục), "cloud" (suy nghĩ/mây), "spiky" (hét/gai), "rect" (hộp chữ nhật), "bg" (thoại ngoài nền).
+3. Thứ tự đọc Manga Nhật: trên xuống dưới, phải sang trái.
+4. Phong cách: ${settings.translationStyle}
+5. TUYỆT ĐỐI KHÔNG dùng dấu ** hay __ trong kết quả.
+6. Kiểm tra lại toàn bộ trường "t": cấm "mày/tao" giữa nam và nữ.
+7. Nếu ảnh không có thoại, trả về [].`;
+
+  const raw = await callGeminiRaw(
+    settings.geminiApiKey.trim(),
+    model,
+    [{ text: prompt }, { inline_data: inlineData }],
+    { temperature: 0.25, fastMode: true, maxOutputTokens: 4096 }
+  );
+
+  const parsed = parseJsonSafely(raw, true);
+  const blocks = (Array.isArray(parsed) ? parsed : [])
+    .filter((item) => Array.isArray(item.b || item.box_2d) && (item.o || item.t || item.originalText || item.translatedText))
+    .map((item, idx) => {
+      const rawBox = (item.b || item.box_2d).map((v) => Math.max(0, Math.min(1000, Math.round(Number(v) || 0))));
+      const shapeRaw = String(item.s || item.shape || 'oval').toLowerCase();
+      const shape = ['oval', 'cloud', 'spiky', 'rect', 'bg'].includes(shapeRaw) ? shapeRaw : 'oval';
+      const orig = stripMarkdownArtifacts(item.o || item.originalText || '');
+      const trans = stripMarkdownArtifacts(item.t || item.translatedText || orig);
+      return {
+        id: `ext-${Date.now()}-${idx}`,
+        box: [
+          Math.min(rawBox[0], rawBox[2]),
+          Math.min(rawBox[1], rawBox[3]),
+          Math.max(rawBox[0], rawBox[2]),
+          Math.max(rawBox[1], rawBox[3]),
+        ],
+        shape,
+        originalText: orig,
+        reading: stripMarkdownArtifacts(item.r || item.reading || ''),
+        translatedText: trans,
+        notes: stripMarkdownArtifacts(item.n || item.notes || ''),
+      };
+    });
+
+  // Tự động lưu vĩnh viễn bản dịch theo cacheKey (URL ảnh) để mở lại không phải dịch lại!
+  if (msg.cacheKey) {
+    await chrome.storage.local.set({
+      [`${PREFIX_IMG}${msg.cacheKey}`]: { blocks, updatedAt: Date.now() },
+    });
+  }
+
+  return { blocks };
+}
+
+async function handleScanContextBatch(msg) {
+  const settings = await getSettings();
+  if (!settings.geminiApiKey.trim()) throw new Error('Chưa nhập Gemini API Key.');
+  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
+  const genre = getGenrePreset(settings.genre);
+  const existing = msg.existingContext || null;
+
+  const presetList = JP_RELATIONSHIP_PRESETS.map((p) => `- "${p.id}": ${p.label}`).join('\n');
+  const prevSummary = existing?.summary
+    ? `Ngữ cảnh đã có:\nCốt truyện: ${existing.summary}\nNhân vật: ${(existing.characters || [])
+        .map((c) => `${c.name} (${c.gender})`)
+        .join(', ')}\nTiến triển: ${existing.progressionSummary || ''}\nHãy cập nhật và mở rộng thêm.\n`
+    : '';
+
+  const prompt = `Bạn là biên tập viên truyện tranh Nhật (Thể loại: ${genre.label}). Đọc loạt trang sau để trích xuất NGỮ CẢNH bằng Tiếng Việt.
+${prevSummary}
+Mã quan hệ hệ thống (chọn đúng 1 presetId):
+${presetList}
+
+Trả về duy nhất 1 JSON object:
+{
+  "summary": "Tóm tắt cốt truyện súc tích",
+  "progressionSummary": "Tiến triển mối quan hệ giữa các nhân vật",
+  "characters": [{"name":"Tên","gender":"Nam|Nữ|Không rõ","role":"Vai trò ngắn"}],
+  "relationships": [{"charA":"A","charB":"B","presetId":"mã trong danh sách","progression":"Tiến triển cụ thể"}],
+  "glossary": [{"term":"Từ gốc","translation":"Dịch chuẩn","note":""}]
+}
+QUY TẮC: TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown! Chỉ trả JSON hợp lệ.`;
+
+  const parts = [{ text: prompt }];
+  for (const item of msg.images || []) {
+    try {
+      const inlineData = await prepareImagePart(item, 768, 0.65);
+      parts.push({ inline_data: inlineData });
+    } catch {
+      // bỏ qua ảnh lỗi lẻ
+    }
+  }
+
+  const raw = await callGeminiRaw(settings.geminiApiKey.trim(), model, parts, {
+    temperature: 0.2,
+    fastMode: true,
+    maxOutputTokens: 4096,
+  });
+  const parsed = parseJsonSafely(raw, false);
+
+  const charMap = new Map();
+  (existing?.characters || []).forEach((c) => charMap.set(c.name.toLowerCase(), c));
+  (parsed.characters || []).forEach((c) => {
+    const name = stripMarkdownArtifacts(c.name || '');
+    if (!name) return;
+    const gRaw = stripMarkdownArtifacts(c.gender || '');
+    const gender = gRaw.includes('Nữ') ? 'Nữ' : gRaw.includes('Nam') ? 'Nam' : 'Không rõ';
+    charMap.set(name.toLowerCase(), { id: `c-${name.toLowerCase()}`, name, gender, role: stripMarkdownArtifacts(c.role || '') });
+  });
+
+  const relMap = new Map();
+  (existing?.relationships || []).forEach((r) => relMap.set(`${r.charA.toLowerCase()}::${r.charB.toLowerCase()}`, r));
+  (parsed.relationships || []).forEach((r) => {
+    const charA = stripMarkdownArtifacts(r.charA || '');
+    const charB = stripMarkdownArtifacts(r.charB || '');
+    if (!charA || !charB) return;
+    const key = `${charA.toLowerCase()}::${charB.toLowerCase()}`;
+    const preset = getRelationshipPresetById(r.presetId || 'strangers_polite');
+    const prev = relMap.get(key);
+    relMap.set(key, {
+      id: prev?.id || `r-${Date.now()}-${relMap.size}`,
+      charA,
+      charB,
+      presetId: preset.id,
+      aSelf: prev?.aSelf || preset.aSelf,
+      aCallsB: prev?.aCallsB || preset.aCallsB,
+      bSelf: prev?.bSelf || preset.bSelf,
+      bCallsA: prev?.bCallsA || preset.bCallsA,
+      tone: prev?.tone || preset.tone,
+      progression: stripMarkdownArtifacts(r.progression || prev?.progression || ''),
+    });
+  });
+
+  const glossMap = new Map();
+  (existing?.glossary || []).forEach((g) => glossMap.set(g.term.toLowerCase(), g));
+  (parsed.glossary || []).forEach((g) => {
+    const term = stripMarkdownArtifacts(g.term || '');
+    const translation = stripMarkdownArtifacts(g.translation || '');
+    if (!term || !translation) return;
+    glossMap.set(term.toLowerCase(), { id: `g-${term.toLowerCase()}`, term, translation, note: stripMarkdownArtifacts(g.note || '') });
+  });
+
+  return {
+    context: {
+      summary: stripMarkdownArtifacts(parsed.summary || existing?.summary || ''),
+      progressionSummary: stripMarkdownArtifacts(parsed.progressionSummary || existing?.progressionSummary || ''),
+      characters: Array.from(charMap.values()),
+      relationships: Array.from(relMap.values()),
+      glossary: Array.from(glossMap.values()),
+      customRules: existing?.customRules || DEFAULT_CUSTOM_RULES,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    switch (msg?.type) {
+      case 'GET_INIT_DATA': {
+        const [settings, autoDomains] = await Promise.all([getSettings(), getAutoDomains()]);
+        return { settings, autoDomains, genres: MANGA_GENRES, presets: JP_RELATIONSHIP_PRESETS };
+      }
+
+      case 'SAVE_SETTINGS': {
+        const cur = await getSettings();
+        const next = { ...cur, ...(msg.settings || {}) };
+        await chrome.storage.local.set({ [KEY_SETTINGS]: next });
+        return { settings: next };
+      }
+
+      case 'TOGGLE_AUTO_DOMAIN': {
+        const domains = await getAutoDomains();
+        const host = msg.hostname;
+        const exists = domains.includes(host);
+        const next = exists ? domains.filter((d) => d !== host) : [...domains, host];
+        await chrome.storage.local.set({ [KEY_AUTO_DOMAINS]: next });
+        return { autoDomains: next, enabled: !exists };
+      }
+
+      case 'GET_PAGE_CACHE': {
+        const keys = (msg.cacheKeys || []).map((k) => `${PREFIX_IMG}${k}`);
+        if (msg.contextKey) keys.push(`${PREFIX_CTX}${msg.contextKey}`);
+        const raw = keys.length > 0 ? await chrome.storage.local.get(keys) : {};
+        const images = {};
+        for (const k of msg.cacheKeys || []) {
+          if (raw[`${PREFIX_IMG}${k}`]) images[k] = raw[`${PREFIX_IMG}${k}`];
+        }
+        const context = msg.contextKey ? raw[`${PREFIX_CTX}${msg.contextKey}`] || null : null;
+        return { images, context };
+      }
+
+      case 'SAVE_IMG_CACHE': {
+        if (msg.cacheKey) {
+          await chrome.storage.local.set({
+            [`${PREFIX_IMG}${msg.cacheKey}`]: { blocks: msg.blocks || [], updatedAt: Date.now() },
+          });
+        }
+        return { ok: true };
+      }
+
+      case 'SAVE_CONTEXT_CACHE': {
+        if (msg.contextKey && msg.context) {
+          await chrome.storage.local.set({ [`${PREFIX_CTX}${msg.contextKey}`]: msg.context });
+        }
+        return { ok: true };
+      }
+
+      case 'DELETE_CONTEXT_CACHE': {
+        if (msg.contextKey) {
+          await chrome.storage.local.remove(`${PREFIX_CTX}${msg.contextKey}`);
+        }
+        return { ok: true };
+      }
+
+      case 'TRANSLATE_IMAGE':
+        return await handleTranslateImage(msg);
+
+      case 'SCAN_CONTEXT_BATCH':
+        return await handleScanContextBatch(msg);
+
+      case 'FETCH_MODELS': {
+        const key = (msg.apiKey || '').trim();
+        if (!key) throw new Error('Chưa nhập API Key.');
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const models = (data.models || [])
+          .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+          .map((m) => m.name.replace(/^models\//, ''))
+          .filter((id) => id.includes('gemini'));
+        return { models };
+      }
+
+      case 'GET_STORAGE_STATS': {
+        const all = await chrome.storage.local.get(null);
+        let imgCount = 0;
+        let ctxCount = 0;
+        for (const k of Object.keys(all)) {
+          if (k.startsWith(PREFIX_IMG)) imgCount++;
+          if (k.startsWith(PREFIX_CTX)) ctxCount++;
+        }
+        return { imgCount, ctxCount };
+      }
+
+      case 'EXPORT_ALL_CACHE': {
+        const all = await chrome.storage.local.get(null);
+        const exported = {};
+        for (const [k, v] of Object.entries(all)) {
+          if (k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX)) {
+            exported[k] = v;
+          }
+        }
+        return { data: exported };
+      }
+
+      case 'IMPORT_ALL_CACHE': {
+        if (msg.data && typeof msg.data === 'object') {
+          await chrome.storage.local.set(msg.data);
+        }
+        return { ok: true };
+      }
+
+      case 'CLEAR_ALL_CACHE': {
+        const all = await chrome.storage.local.get(null);
+        const toRemove = Object.keys(all).filter(
+          (k) => k.startsWith(PREFIX_IMG) || k.startsWith(PREFIX_CTX)
+        );
+        if (toRemove.length > 0) await chrome.storage.local.remove(toRemove);
+        return { removed: toRemove.length };
+      }
+
+      default:
+        return { error: 'Unknown message type' };
+    }
+  })()
+    .then((result) => sendResponse({ ok: true, ...result }))
+    .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+
+  return true; // giữ kênh async mở cho sendResponse
+});
