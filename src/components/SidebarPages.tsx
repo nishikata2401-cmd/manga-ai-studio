@@ -8,7 +8,6 @@ interface SidebarPagesProps {
   onSelectPage: (index: number) => void;
 }
 
-// Giữ nguyên bề rộng w-48, tăng gấp đôi chiều dài thumbnail (138 -> 276)
 const ITEM_HEIGHT = 276;
 const OVERSCAN = 3;
 
@@ -36,6 +35,7 @@ const PageThumbItem: React.FC<{
 
   return (
     <button
+      type="button"
       onClick={onClick}
       className={`w-full h-[264px] p-2 rounded-lg border text-left transition flex flex-col items-center gap-1.5 ${
         isActive
@@ -91,6 +91,8 @@ const PageThumbItem: React.FC<{
 
 export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, onSelectPage }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const isHoveringSidebarRef = useRef(false);
+
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(600);
   const [jumpInput, setJumpInput] = useState('');
@@ -105,13 +107,14 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
     return () => ro.disconnect();
   }, []);
 
+  // Chỉ tự cuộn thanh bên trái khi người dùng KHÔNG đang rê chuột kéo tìm trang bên trái
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || pages.length === 0) return;
+    if (!el || pages.length === 0 || isHoveringSidebarRef.current) return;
     const targetTop = activeIndex * ITEM_HEIGHT;
     const targetBottom = targetTop + ITEM_HEIGHT;
     if (targetTop < el.scrollTop || targetBottom > el.scrollTop + el.clientHeight) {
-      el.scrollTo({ top: Math.max(0, targetTop - el.clientHeight / 4), behavior: 'smooth' });
+      el.scrollTo({ top: Math.max(0, targetTop - el.clientHeight / 4), behavior: 'auto' });
     }
   }, [activeIndex, pages.length]);
 
@@ -126,33 +129,66 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
 
   const translatedCount = pages.filter((p) => p.status === 'done' || p.blocks.length > 0).length;
 
-  const handleJump = (e: React.FormEvent) => {
-    e.preventDefault();
-    const n = parseInt(jumpInput, 10);
-    if (!Number.isNaN(n) && n >= 1 && n <= pages.length) {
-      onSelectPage(n - 1);
+  const executeJump = () => {
+    const n = parseInt(jumpInput.trim(), 10);
+    if (!Number.isNaN(n) && pages.length > 0) {
+      const clamped = Math.max(1, Math.min(pages.length, n));
+      const idx = clamped - 1;
+      onSelectPage(idx);
       setJumpInput('');
+      // Cuộn luôn cột trái tới đúng thumbnail trang vừa nhảy tới
+      if (containerRef.current) {
+        containerRef.current.scrollTo({
+          top: Math.max(0, idx * ITEM_HEIGHT - 20),
+          behavior: 'auto',
+        });
+      }
     }
   };
 
+  const handleJumpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    executeJump();
+  };
+
   return (
-    <aside className="w-48 bg-zinc-900/90 border-r border-zinc-800 flex flex-col shrink-0">
+    <aside
+      onMouseEnter={() => {
+        isHoveringSidebarRef.current = true;
+      }}
+      onMouseLeave={() => {
+        isHoveringSidebarRef.current = false;
+      }}
+      className="w-48 bg-zinc-900/90 border-r border-zinc-800 flex flex-col shrink-0"
+    >
       <div className="p-2.5 border-b border-zinc-800 space-y-2">
         <div className="flex items-center justify-between text-xs">
           <span className="font-semibold text-zinc-200">Trang ({pages.length})</span>
           <span className="text-emerald-400 font-medium">Đã dịch: {translatedCount}</span>
         </div>
-        {pages.length > 5 && (
-          <form onSubmit={handleJump} className="flex gap-1">
+        {pages.length > 1 && (
+          <form onSubmit={handleJumpSubmit} className="flex gap-1">
             <input
               type="number"
               min={1}
               max={pages.length}
               value={jumpInput}
               onChange={(e) => setJumpInput(e.target.value)}
-              placeholder={`Đến trang 1-${pages.length}`}
-              className="w-full px-2 py-1 text-xs bg-zinc-950 border border-zinc-700 rounded focus:outline-none focus:border-sky-500"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  executeJump();
+                }
+              }}
+              placeholder={`1 - ${pages.length}`}
+              className="flex-1 min-w-0 px-2 py-1 text-xs bg-zinc-950 border border-zinc-700 rounded focus:outline-none focus:border-sky-500"
             />
+            <button
+              type="submit"
+              className="px-2 py-1 text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white rounded shrink-0"
+            >
+              Đi
+            </button>
           </form>
         )}
       </div>
