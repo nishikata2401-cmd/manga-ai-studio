@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, AlertCircle, Loader2, FileImage } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, BookOpen, CheckCircle2, FileImage, List, Loader2 } from 'lucide-react';
+import { ChapterInfo, extractChapters } from '../services/fileLoader';
 import { MangaPage } from '../types/manga';
 
 interface SidebarPagesProps {
@@ -89,13 +90,116 @@ const PageThumbItem: React.FC<{
   );
 };
 
+const ChapterThumbItem: React.FC<{
+  chapter: ChapterInfo;
+  chapterNumber: number;
+  firstPage: MangaPage;
+  translatedInChapter: number;
+  isActive: boolean;
+  onClick: () => void;
+}> = ({ chapter, chapterNumber, firstPage, translatedInChapter, isActive, onClick }) => {
+  const [thumb, setThumb] = useState<string>('');
+
+  useEffect(() => {
+    let cancelled = false;
+    firstPage
+      .getThumbnailDataUrl()
+      .then((url) => {
+        if (!cancelled) setThumb(url);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [firstPage]);
+
+  const allDone = translatedInChapter > 0 && translatedInChapter >= chapter.count;
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`w-full h-[264px] p-2 rounded-lg border text-left transition flex flex-col items-center gap-1.5 ${
+        isActive
+          ? 'bg-amber-500/15 border-amber-400 ring-1 ring-amber-400'
+          : 'bg-zinc-900/70 border-zinc-800 hover:border-zinc-600'
+      }`}
+    >
+      <div className="relative w-full flex-1 bg-zinc-950 rounded overflow-hidden flex items-center justify-center">
+        {thumb ? (
+          <img
+            src={thumb}
+            alt={chapter.name}
+            className="h-full w-full object-contain"
+            loading="lazy"
+          />
+        ) : (
+          <FileImage className="w-6 h-6 text-zinc-700 animate-pulse" />
+        )}
+
+        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[10px] font-bold bg-black/80 rounded text-amber-300">
+          Ch.{chapterNumber}
+        </span>
+
+        <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 text-[9.5px] font-medium bg-black/80 rounded text-zinc-200">
+          Tr.{chapter.startIndex + 1}-{chapter.endIndex + 1}
+        </span>
+
+        {translatedInChapter > 0 && (
+          <span
+            className={`absolute bottom-1 right-1 px-1.5 py-0.5 text-[9.5px] font-semibold rounded ${
+              allDone
+                ? 'bg-emerald-600/90 text-white'
+                : 'bg-black/80 text-emerald-300 border border-emerald-500/40'
+            }`}
+          >
+            {translatedInChapter}/{chapter.count}
+          </span>
+        )}
+      </div>
+
+      <div className="w-full px-0.5 shrink-0">
+        <div
+          className="text-[11px] font-semibold text-zinc-100 truncate"
+          title={`${chapter.name} (${chapter.count} trang)`}
+        >
+          {chapter.name}
+        </div>
+        <div className="text-[10px] text-zinc-500 flex items-center justify-between">
+          <span>{chapter.count} trang</span>
+          <span>Trang đầu #{chapter.startIndex + 1}</span>
+        </div>
+      </div>
+    </button>
+  );
+};
+
 export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, onSelectPage }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const isHoveringSidebarRef = useRef(false);
 
+  const [activeTab, setActiveTab] = useState<'pages' | 'chapters'>('pages');
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(600);
   const [jumpInput, setJumpInput] = useState('');
+
+  const chapters = useMemo(() => extractChapters(pages), [pages]);
+  const hasMultipleChapters = chapters.length > 1;
+
+  // Nếu mở file mới không có chia chương -> tự quay về tab Trang
+  useEffect(() => {
+    if (!hasMultipleChapters && activeTab === 'chapters') {
+      setActiveTab('pages');
+    }
+  }, [hasMultipleChapters, activeTab]);
+
+  // Đặt lại vị trí cuộn khi đổi giữa tab Trang và Mục lục
+  useEffect(() => {
+    if (containerRef.current) {
+      containerRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -107,25 +211,21 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
     return () => ro.disconnect();
   }, []);
 
-  // Chỉ tự cuộn thanh bên trái khi người dùng KHÔNG đang rê chuột kéo tìm trang bên trái
+  // Tự cuộn thanh bên trái khi đang ở tab Trang và người dùng không di chuột vào cột trái
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || pages.length === 0 || isHoveringSidebarRef.current) return;
+    if (!el || pages.length === 0 || isHoveringSidebarRef.current || activeTab !== 'pages') return;
     const targetTop = activeIndex * ITEM_HEIGHT;
     const targetBottom = targetTop + ITEM_HEIGHT;
     if (targetTop < el.scrollTop || targetBottom > el.scrollTop + el.clientHeight) {
       el.scrollTo({ top: Math.max(0, targetTop - el.clientHeight / 4), behavior: 'auto' });
     }
-  }, [activeIndex, pages.length]);
+  }, [activeIndex, pages.length, activeTab]);
 
-  const totalHeight = pages.length * ITEM_HEIGHT;
+  const itemCount = activeTab === 'chapters' ? chapters.length : pages.length;
+  const totalHeight = itemCount * ITEM_HEIGHT;
   const startIdx = Math.max(0, Math.floor(scrollTop / ITEM_HEIGHT) - OVERSCAN);
-  const endIdx = Math.min(pages.length - 1, Math.ceil((scrollTop + viewportH) / ITEM_HEIGHT) + OVERSCAN);
-
-  const visibleItems: MangaPage[] = [];
-  for (let i = startIdx; i <= endIdx; i++) {
-    if (pages[i]) visibleItems.push(pages[i]);
-  }
+  const endIdx = Math.min(itemCount - 1, Math.ceil((scrollTop + viewportH) / ITEM_HEIGHT) + OVERSCAN);
 
   const translatedCount = pages.filter((p) => p.status === 'done' || p.blocks.length > 0).length;
 
@@ -136,8 +236,7 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
       const idx = clamped - 1;
       onSelectPage(idx);
       setJumpInput('');
-      // Cuộn luôn cột trái tới đúng thumbnail trang vừa nhảy tới
-      if (containerRef.current) {
+      if (activeTab === 'pages' && containerRef.current) {
         containerRef.current.scrollTo({
           top: Math.max(0, idx * ITEM_HEIGHT - 20),
           behavior: 'auto',
@@ -150,6 +249,11 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
     e.preventDefault();
     executeJump();
   };
+
+  const visibleIndices: number[] = [];
+  for (let i = startIdx; i <= endIdx; i++) {
+    visibleIndices.push(i);
+  }
 
   return (
     <aside
@@ -166,6 +270,35 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
           <span className="font-semibold text-zinc-200">Trang ({pages.length})</span>
           <span className="text-emerald-400 font-medium">Đã dịch: {translatedCount}</span>
         </div>
+
+        {/* Nút chuyển đổi Trang / Mục lục chương (hiện khi CBZ có nhiều folder chương) */}
+        {hasMultipleChapters && (
+          <div className="grid grid-cols-2 gap-1 bg-zinc-950 p-0.5 rounded-lg border border-zinc-800 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setActiveTab('pages')}
+              className={`py-1 rounded-md font-semibold flex items-center justify-center gap-1 transition ${
+                activeTab === 'pages'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <List className="w-3 h-3" /> Trang
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('chapters')}
+              className={`py-1 rounded-md font-semibold flex items-center justify-center gap-1 transition ${
+                activeTab === 'chapters'
+                  ? 'bg-amber-500 text-zinc-950'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <BookOpen className="w-3 h-3" /> Chương ({chapters.length})
+            </button>
+          </div>
+        )}
+
         {pages.length > 1 && (
           <form onSubmit={handleJumpSubmit} className="flex gap-1">
             <input
@@ -204,24 +337,67 @@ export const SidebarPages: React.FC<SidebarPagesProps> = ({ pages, activeIndex, 
           </div>
         ) : (
           <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
-            {visibleItems.map((page) => (
-              <div
-                key={page.id}
-                style={{
-                  position: 'absolute',
-                  top: `${page.index * ITEM_HEIGHT}px`,
-                  left: 0,
-                  right: 0,
-                  height: `${ITEM_HEIGHT}px`,
-                }}
-              >
-                <PageThumbItem
-                  page={page}
-                  isActive={page.index === activeIndex}
-                  onClick={() => onSelectPage(page.index)}
-                />
-              </div>
-            ))}
+            {activeTab === 'pages'
+              ? visibleIndices.map((idx) => {
+                  const page = pages[idx];
+                  if (!page) return null;
+                  return (
+                    <div
+                      key={page.id}
+                      style={{
+                        position: 'absolute',
+                        top: `${idx * ITEM_HEIGHT}px`,
+                        left: 0,
+                        right: 0,
+                        height: `${ITEM_HEIGHT}px`,
+                      }}
+                    >
+                      <PageThumbItem
+                        page={page}
+                        isActive={page.index === activeIndex}
+                        onClick={() => onSelectPage(page.index)}
+                      />
+                    </div>
+                  );
+                })
+              : visibleIndices.map((idx) => {
+                  const ch = chapters[idx];
+                  const firstPage = ch ? pages[ch.startIndex] : null;
+                  if (!ch || !firstPage) return null;
+
+                  let translatedInChapter = 0;
+                  for (let pIdx = ch.startIndex; pIdx <= ch.endIndex; pIdx++) {
+                    const p = pages[pIdx];
+                    if (p && (p.status === 'done' || p.blocks.length > 0)) {
+                      translatedInChapter++;
+                    }
+                  }
+
+                  const isCurrentChapter =
+                    activeIndex >= ch.startIndex && activeIndex <= ch.endIndex;
+
+                  return (
+                    <div
+                      key={`${ch.name}-${ch.startIndex}`}
+                      style={{
+                        position: 'absolute',
+                        top: `${idx * ITEM_HEIGHT}px`,
+                        left: 0,
+                        right: 0,
+                        height: `${ITEM_HEIGHT}px`,
+                      }}
+                    >
+                      <ChapterThumbItem
+                        chapter={ch}
+                        chapterNumber={idx + 1}
+                        firstPage={firstPage}
+                        translatedInChapter={translatedInChapter}
+                        isActive={isCurrentChapter}
+                        onClick={() => onSelectPage(ch.startIndex)}
+                      />
+                    </div>
+                  );
+                })}
           </div>
         )}
       </div>
