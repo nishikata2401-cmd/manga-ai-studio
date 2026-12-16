@@ -31,12 +31,27 @@ const SAFETY_BLOCK_NONE = [
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
 ];
 
-async function callGeminiRaw(
+/** Lấy danh sách toàn bộ API Key hợp lệ (gộp cả geminiApiKeys lẫn geminiApiKey cũ) */
+export function getAllApiKeys(settings: AppSettings): string[] {
+  const list = [...(settings.geminiApiKeys || [])];
+  if (settings.geminiApiKey?.trim() && !list.includes(settings.geminiApiKey.trim())) {
+    list.unshift(settings.geminiApiKey.trim());
+  }
+  return Array.from(new Set(list.map((k) => k.trim()).filter(Boolean)));
+}
+
+export function maskApiKey(key: string): string {
+  const k = key.trim();
+  if (k.length <= 12) return k;
+  return `${k.slice(0, 7)}...${k.slice(-4)}`;
+}
+
+async function callSingleKey(
   apiKey: string,
   model: string,
   parts: Array<Record<string, unknown>>,
   options: { temperature?: number; fastMode?: boolean; maxOutputTokens?: number } = {}
-): Promise<string> {
+): Promise<{ text?: string; retryableWithNextKey?: boolean; error?: string }> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -47,14 +62,12 @@ async function callGeminiRaw(
       responseMimeType: 'application/json',
       maxOutputTokens: options.maxOutputTokens ?? 4096,
     };
-
     if (useThinkingConfig && options.fastMode) {
       const lower = model.toLowerCase();
       if (lower.includes('gemini-3') || lower.includes('gemini-4')) {
         generationConfig.thinkingConfig = { thinkingLevel: 'low' };
       }
     }
-
     return {
       contents: [{ parts }],
       safetySettings: useOffSafety ? SAFETY_OFF : SAFETY_BLOCK_NONE,
@@ -62,13 +75,27 @@ async function callGeminiRaw(
     };
   };
 
-  let res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(makePayload(true, true)),
-  });
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(makePayload(true, true)),
+    });
+  } catch (netErr) {
+    return {
+      retryableWithNextKey: true,
+      error: `Lỗi kết nối mạng: ${netErr instanceof Error ? netErr.message : String(netErr)}`,
+    };
+  }
 
   if (res.status === 400) {
+    const firstErrText = await res.text();
+    // Nếu chính bản thân API Key bị sai -> chuyển ngay sang Key tiếp theo!
+    if (/API_KEY_INVALID|API key not valid/i.test(firstErrText)) {
+      return { retryableWithNextKey: true, error: 'API Key không hợp lệ (API_KEY_INVALID).' };
+    }
+    // Ngược lại thử bỏ thinkingConfig & OFF
     res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -78,41 +105,101 @@ async function callGeminiRaw(
 
   if (!res.ok) {
     const errText = await res.text();
+    const isKeyOrQuotaErr =
+      res.status === 401 ||
+      res.status === 403 ||
+      res.status === 429 ||
+      res.status === 500 ||
+      res.status === 503 ||
+      /API_KEY|QUOTA|RESOURCE_EXHAUSTED|PERMISSION_DENIED|RATE_LIMIT/i.test(errText);
+
     if (res.status === 429) {
-      throw new Error('Hết hạn mức gọi API tạm thời (429 Rate Limit). Hãy đợi vài giây hoặc đổi model khác.');
+      return { retryableWithNextKey: true, error: 'Hết hạn mức (429 Rate Limit / Quota).' };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { retryableWithNextKey: true, error: `Key bị từ chối (${res.status}).` };
     }
     if (res.status === 404) {
-      throw new Error(`Model "${model}" không tồn tại. Hãy bấm "Lấy model từ Key" trong Cài đặt.`);
+      return {
+        retryableWithNextKey: false,
+        error: `Model "${model}" không tồn tại. Hãy bấm "Lấy model từ Key" trong Cài đặt.`,
+      };
     }
-    throw new Error(`Lỗi Gemini API (${res.status}): ${errText.slice(0, 260)}`);
+    return {
+      retryableWithNextKey: isKeyOrQuotaErr,
+      error: `Lỗi Gemini (${res.status}): ${errText.slice(0, 220)}`,
+    };
   }
 
   const data = await res.json();
-
   const blockReason: string | undefined = data?.promptFeedback?.blockReason;
   if (blockReason) {
-    throw new Error(
-      `Bị bộ lọc nội dung của Google chặn (${blockReason}). Mẹo: Thử đổi sang model khác (VD: gemini-3.5-flash-lite hoặc gemini-3.8-flash).`
-    );
+    return {
+      retryableWithNextKey: false,
+      error: `Bị bộ lọc nội dung Google chặn (${blockReason}). Thử đổi sang model khác.`,
+    };
   }
 
   const candidate = data?.candidates?.[0];
   const finishReason: string | undefined = candidate?.finishReason;
 
   if (!candidate?.content?.parts?.length) {
-    if (finishReason === 'SAFETY' || finishReason === 'PROHIBITED_CONTENT' || finishReason === 'IMAGE_SAFETY') {
-      throw new Error(
-        `Trang này bị bộ lọc cứng của Google chặn (${finishReason}). Mẹo: Thử đổi sang model khác trong Cài đặt.`
-      );
-    }
-    throw new Error(`Gemini không trả về nội dung (finishReason: ${finishReason || 'UNKNOWN'}).`);
+    return {
+      retryableWithNextKey: false,
+      error: `Không nhận được nội dung (${finishReason || 'BLOCKED'}). Thử đổi model khác.`,
+    };
   }
 
-  const textParts = candidate.content.parts
+  const text = candidate.content.parts
     .filter((p: { thought?: boolean; text?: string }) => !p.thought && typeof p.text === 'string')
-    .map((p: { text: string }) => p.text);
+    .map((p: { text: string }) => p.text)
+    .join('')
+    .trim();
 
-  return textParts.join('').trim();
+  return { text };
+}
+
+/**
+ * Tự động xoay vòng toàn bộ danh sách API Key khi Key hiện tại gặp lỗi 429/403/401/hết quota
+ */
+async function callGeminiWithFailover(
+  settings: AppSettings,
+  parts: Array<Record<string, unknown>>,
+  options: { temperature?: number; fastMode?: boolean; maxOutputTokens?: number } = {},
+  onKeySwitched?: (newIndex: number, totalKeys: number, masked: string) => void
+): Promise<string> {
+  const keys = getAllApiKeys(settings);
+  if (keys.length === 0) {
+    throw new Error('Vui lòng thêm ít nhất 1 Gemini API Key trong phần Cài đặt.');
+  }
+
+  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
+  const startIdx = ((settings.activeApiKeyIndex || 0) % keys.length + keys.length) % keys.length;
+  const errors: string[] = [];
+
+  for (let attempt = 0; attempt < keys.length; attempt++) {
+    const idx = (startIdx + attempt) % keys.length;
+    const key = keys[idx];
+    const result = await callSingleKey(key, model, parts, options);
+
+    if (result.text !== undefined) {
+      if (attempt > 0) {
+        onKeySwitched?.(idx, keys.length, maskApiKey(key));
+      }
+      return result.text;
+    }
+
+    errors.push(`Key #${idx + 1} (${maskApiKey(key)}): ${result.error}`);
+    if (!result.retryableWithNextKey) {
+      throw new Error(result.error || 'Lỗi Gemini API.');
+    }
+  }
+
+  throw new Error(
+    keys.length > 1
+      ? `Tất cả ${keys.length} API Key đều gặp lỗi! Chi tiết: ${errors.join(' | ')}`
+      : errors[0] || 'Lỗi Gemini API.'
+  );
 }
 
 function parseJsonSafely<T>(raw: string, expectArray: boolean): T {
@@ -131,23 +218,19 @@ function parseJsonSafely<T>(raw: string, expectArray: boolean): T {
   }
 }
 
-/**
- * Luật cấm "mày - tao" giữa nam và nữ cực mạnh kèm bảng quy đổi đại từ tiếng Nhật tường minh
- */
 function buildStrictPronounRule(settings: AppSettings, ctx?: StoryContext | null): string {
   const customRule = ctx?.customRules?.trim() || DEFAULT_CUSTOM_RULES;
   if (!settings.strictNoMayTao) {
     return `QUY TẮC XƯNG HÔ:\n- ${customRule}`;
   }
-
-  return `LUẬT SỐ 0 — CẤM TUYỆT ĐỐI "MÀY / TAO" GIỮA NAM VÀ NỮ (VI PHẠM = LỖI NGHIÊM TRỌNG):
-- KHÔNG BAO GIỜ dùng từ "mày" hoặc "tao" khi nhân vật Nam nói chuyện với nhân vật Nữ (hoặc Nữ nói với Nam), kể cả khi đang cãi nhau, tức giận, hay trong cảnh thân mật/18+!
-- Quy đổi đại từ tiếng Nhật BẮT BUỘC khi Nam ↔ Nữ nói chuyện:
-  + 俺 / 僕 / わし (Nam tự xưng với Nữ) => dịch là "anh", "tôi", hoặc "tớ" (CẤM dịch là "tao").
-  + お前 / あんた / 君 / てめえ (Nam gọi Nữ) => dịch là "em", "cậu", hoặc "cô" (CẤM dịch là "mày").
-  + 私 / あたし / うち (Nữ tự xưng với Nam) => dịch là "em", "tôi", "tớ", hoặc "mình" (CẤM dịch là "tao").
-  + あんた / お前 / あなた (Nữ gọi Nam) => dịch là "anh", "cậu", hoặc "ông" (CẤM dịch là "mày").
-- Nếu KHÔNG CHẮC CHẮN giới tính người nói và người nghe, MẶC ĐỊNH dùng "tôi - cậu" hoặc "anh - em", KHÔNG ĐƯỢC tự ý dùng "mày - tao".
+  return `LUẬT SỐ 0 — CẤM TUYỆT ĐỐI "MÀY / TAO" GIỮA NAM VÀ NỮ:
+- KHÔNG BAO GIỜ dùng từ "mày" hoặc "tao" khi nhân vật Nam nói chuyện với nhân vật Nữ (hoặc ngược lại), kể cả khi cãi nhau hay cảnh 18+!
+- Quy đổi đại từ tiếng Nhật BẮT BUỘC khi Nam ↔ Nữ:
+  + 俺 / 僕 / わし (Nam nói với Nữ) => "anh", "tôi", hoặc "tớ" (CẤM "tao").
+  + お前 / あんた / 君 / てめえ (Nam gọi Nữ) => "em", "cậu", hoặc "cô" (CẤM "mày").
+  + 私 / あたし / うち (Nữ nói với Nam) => "em", "tôi", "tớ", hoặc "mình" (CẤM "tao").
+  + あんた / お前 / あなた (Nữ gọi Nam) => "anh", "cậu", hoặc "ông" (CẤM "mày").
+- Nếu không chắc giới tính người nghe, MẶC ĐỊNH dùng "tôi - cậu" hoặc "anh - em".
 - Quy tắc bổ sung: ${customRule}`;
 }
 
@@ -157,10 +240,7 @@ function buildContextPromptBlock(settings: AppSettings, ctx?: StoryContext | nul
 
   let storySection = '';
   if (ctx) {
-    const charsText = ctx.characters
-      .map((c) => `- ${c.name} (${c.gender}): ${c.role}`)
-      .join('\n');
-
+    const charsText = ctx.characters.map((c) => `- ${c.name} (${c.gender}): ${c.role}`).join('\n');
     const relText = ctx.relationships
       .map(
         (r) =>
@@ -169,7 +249,6 @@ function buildContextPromptBlock(settings: AppSettings, ctx?: StoryContext | nul
           })`
       )
       .join('\n');
-
     const glossaryText = ctx.glossary
       .filter((g) => g.term.trim() && g.translation.trim())
       .map((g) => `- ${g.term} => ${g.translation}${g.note ? ` (${g.note})` : ''}`)
@@ -192,9 +271,7 @@ ${storySection}`;
 
 function normalizeShape(raw?: string): BubbleShape {
   const s = (raw || '').toLowerCase().trim();
-  if (s === 'oval' || s === 'cloud' || s === 'spiky' || s === 'rect' || s === 'bg') {
-    return s;
-  }
+  if (s === 'oval' || s === 'cloud' || s === 'spiky' || s === 'rect' || s === 'bg') return s;
   return 'oval';
 }
 
@@ -213,21 +290,14 @@ interface RawGeminiBubble {
   notes?: string;
 }
 
-/**
- * Dịch 1 trang truyện nhanh, sát thể loại, nhận diện hình dạng bóng thoại & chặn mày-tao nam-nữ
- */
 export async function translateMangaPageWithGemini(
   imageDataUrl: string,
   settings: AppSettings,
   previousContextLines: string[] = [],
-  storyContext?: StoryContext | null
+  storyContext?: StoryContext | null,
+  onKeySwitched?: (newIndex: number, totalKeys: number, masked: string) => void
 ): Promise<TextBlock[]> {
-  if (!settings.geminiApiKey.trim()) {
-    throw new Error('Vui lòng nhập Gemini API Key trong phần Cài đặt.');
-  }
-
   const { mimeType, base64 } = await compressImageForAI(imageDataUrl, 1280, 0.8);
-  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
 
   const prevBlock =
     previousContextLines.length > 0
@@ -237,36 +307,30 @@ export async function translateMangaPageWithGemini(
       : '';
 
   const contextBlock = buildContextPromptBlock(settings, storyContext);
-
   const studyFields = settings.includeStudyNotes
     ? `"r":"hiragana/pinyin (trống nếu tiếng Anh)","n":"ghi chú ngắn (trống nếu đơn giản)"`
     : `"r":"","n":""`;
 
   const prompt = `Bạn là hệ thống OCR và dịch giả văn học truyện tranh chuyên nghiệp sang ${settings.targetLang}.
-Hãy đọc hình ảnh trang truyện, quan sát kỹ giới tính và biểu cảm của nhân vật đang nói để chọn xưng hô CHUẨN XÁC NHẤT, quét toàn bộ bóng thoại, khung dẫn chuyện và thoại viết ngoài nền (bỏ qua âm thanh SFX trang trí thuần túy, riêng thể loại Hentai hãy giữ các lời rên/cảm thán có chữ rõ ràng).
+Đọc hình ảnh trang truyện, quan sát kỹ giới tính và biểu cảm của nhân vật đang nói để chọn xưng hô CHUẨN XÁC NHẤT, quét toàn bộ bóng thoại, khung dẫn chuyện và thoại viết ngoài nền (bỏ qua âm thanh SFX trang trí thuần túy, riêng thể loại Hentai hãy giữ các lời rên/cảm thán có chữ rõ ràng).
 ${contextBlock}${prevBlock}
 Trả về MẢNG JSON gọn:
 [{"b":[ymin,xmin,ymax,xmax],"s":"oval|cloud|spiky|rect|bg","o":"chữ gốc","t":"dịch ${settings.targetLang}",${studyFields}}]
 
 Quy tắc kỹ thuật:
-1. "b": tọa độ [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát ĐÚNG phần bóng thoại (hoặc ôm sát chữ nếu là thoại ngoài nền). Gom các dòng trong cùng 1 ô thoại thành 1 phần tử.
-2. "s" (Hình dạng bóng thoại):
-   - "oval": bóng thoại tròn / bầu dục thông thường
-   - "cloud": bóng thoại suy nghĩ / gợn mây
-   - "spiky": bóng thoại hét lớn / có gai nhọn
-   - "rect": khung dẫn chuyện / hộp hình chữ nhật
-   - "bg": chữ viết thẳng trên nền tranh (không có viền bóng thoại)
+1. "b": tọa độ [ymin,xmin,ymax,xmax] thang 0..1000 ôm sát ĐÚNG phần bóng thoại (hoặc ôm sát chữ nếu là thoại nền). Gom các dòng cùng 1 ô thoại thành 1 phần tử.
+2. "s": "oval" (bóng thoại tròn/bầu dục), "cloud" (suy nghĩ/mây), "spiky" (hét/gai), "rect" (hộp chữ nhật), "bg" (thoại ngoài nền).
 3. Thứ tự đọc Manga Nhật: trên xuống dưới, phải sang trái.
 4. Phong cách bổ sung: ${settings.translationStyle}
 5. TUYỆT ĐỐI KHÔNG dùng ký tự Markdown ** hoặc __ trong kết quả.
-6. Kiểm tra lại toàn bộ trường "t" trước khi xuất: nếu thấy từ "mày" hoặc "tao" trong lời thoại giữa nam và nữ, PHẢI đổi ngay sang "anh/em", "tôi/cậu" hoặc "tôi/cô".
+6. Kiểm tra lại toàn bộ trường "t": nếu thấy "mày" hoặc "tao" giữa nam và nữ, PHẢI đổi sang "anh/em", "tôi/cậu" hoặc "tôi/cô".
 7. Nếu trang không có chữ, trả về [].`;
 
-  const rawText = await callGeminiRaw(
-    settings.geminiApiKey.trim(),
-    model,
+  const rawText = await callGeminiWithFailover(
+    settings,
     [{ text: prompt }, { inline_data: { mime_type: mimeType, data: base64 } }],
-    { temperature: 0.25, fastMode: true, maxOutputTokens: 4096 }
+    { temperature: 0.25, fastMode: true, maxOutputTokens: 4096 },
+    onKeySwitched
   );
 
   const parsed = parseJsonSafely<RawGeminiBubble[]>(rawText, true);
@@ -286,9 +350,6 @@ Quy tắc kỹ thuật:
       );
       const orig = stripMarkdownArtifacts(item.o || item.originalText || '');
       const trans = stripMarkdownArtifacts(item.t || item.translatedText || orig);
-      const read = stripMarkdownArtifacts(item.r || item.reading || '');
-      const note = stripMarkdownArtifacts(item.n || item.notes || '');
-
       return {
         id: `call-${Date.now()}-${idx}`,
         box: [
@@ -299,9 +360,9 @@ Quy tắc kỹ thuật:
         ],
         shape: normalizeShape(item.s || item.shape),
         originalText: orig,
-        reading: read,
+        reading: stripMarkdownArtifacts(item.r || item.reading || ''),
         translatedText: trans,
-        notes: note,
+        notes: stripMarkdownArtifacts(item.n || item.notes || ''),
       };
     });
 }
@@ -325,18 +386,17 @@ export async function scanMangaContextWithGemini(
   settings: AppSettings,
   existingContext: StoryContext | null,
   onProgress: (done: number, total: number, msg: string) => void,
-  shouldStop: () => boolean
+  shouldStop: () => boolean,
+  onKeySwitched?: (newIndex: number, totalKeys: number, masked: string) => void
 ): Promise<StoryContext> {
-  if (!settings.geminiApiKey.trim()) {
-    throw new Error('Vui lòng nhập Gemini API Key trước khi quét ngữ cảnh.');
+  if (getAllApiKeys(settings).length === 0) {
+    throw new Error('Vui lòng thêm ít nhất 1 Gemini API Key trước khi quét ngữ cảnh.');
   }
   if (targetPages.length === 0) {
     throw new Error('Không có trang nào trong phạm vi đã chọn.');
   }
 
-  const model = settings.geminiModel.trim() || 'gemini-4-hydrogen';
   const genrePreset = getGenrePreset(settings.genre);
-
   let pagesToScan = targetPages;
   if (targetPages.length > 80) {
     const step = targetPages.length / 80;
@@ -366,7 +426,6 @@ export async function scanMangaContextWithGemini(
 
   for (let start = 0; start < pagesToScan.length; start += BATCH_SIZE) {
     if (shouldStop()) break;
-
     const batch = pagesToScan.slice(start, start + BATCH_SIZE);
     onProgress(
       start,
@@ -375,58 +434,40 @@ export async function scanMangaContextWithGemini(
     );
 
     const parts: Array<Record<string, unknown>> = [];
-
     const prevStateText = runningSummary
-      ? `Ngữ cảnh đã tích lũy:\nCốt truyện hiện tại: ${runningSummary}\nNhân vật đã biết: ${Array.from(
-          charMap.values()
-        )
+      ? `Ngữ cảnh đã tích lũy:\nCốt truyện: ${runningSummary}\nNhân vật: ${Array.from(charMap.values())
           .map((c) => `${c.name} (${c.gender})`)
-          .join(', ')}\nTiến triển hiện tại: ${runningProgression}\nHãy cập nhật và mở rộng dựa trên các trang mới.\n`
+          .join(', ')}\nTiến triển: ${runningProgression}\nHãy cập nhật và mở rộng thêm.\n`
       : '';
 
-    const prompt = `Bạn là biên tập viên truyện tranh Nhật Bản (Thể loại: ${genrePreset.label}). Hãy đọc loạt trang truyện dưới đây để trích xuất NGỮ CẢNH PHỤC VỤ DỊCH THUẬT bằng Tiếng Việt.
+    const prompt = `Bạn là biên tập viên truyện tranh Nhật (Thể loại: ${genrePreset.label}). Đọc loạt trang truyện dưới đây để trích xuất NGỮ CẢNH PHỤC VỤ DỊCH THUẬT bằng Tiếng Việt.
 ${prevStateText}
-Danh sách mã mối quan hệ hệ thống (chọn đúng 1 presetId phù hợp nhất cho mỗi cặp nhân vật):
+Danh sách mã mối quan hệ hệ thống:
 ${presetListPrompt}
 
 Trả về duy nhất 1 JSON object:
 {
-  "summary": "Tóm tắt mạch cốt truyện rõ ràng bằng tiếng Việt thuần",
-  "progressionSummary": "Tóm tắt sự tiến triển trong mối quan hệ giữa các nhân vật",
-  "characters": [
-    { "name": "Tên nhân vật", "gender": "Nam" hoặc "Nữ" hoặc "Không rõ", "role": "Vai trò, tính cách ngắn gọn" }
-  ],
-  "relationships": [
-    {
-      "charA": "Tên A (người lớn tuổi hơn / nam / tiền bối / cấp trên nếu có thứ bậc)",
-      "charB": "Tên B",
-      "presetId": "1 mã chính xác trong danh sách hệ thống",
-      "progression": "Tiến triển cụ thể giữa A và B"
-    }
-  ],
-  "glossary": [
-    { "term": "Tên riêng / Thuật ngữ gốc", "translation": "Cách dịch thống nhất", "note": "Giải thích ngắn" }
-  ]
+  "summary": "Tóm tắt mạch cốt truyện bằng tiếng Việt thuần",
+  "progressionSummary": "Sự tiến triển trong mối quan hệ giữa các nhân vật",
+  "characters": [{ "name": "Tên", "gender": "Nam|Nữ|Không rõ", "role": "Vai trò ngắn" }],
+  "relationships": [{ "charA": "A", "charB": "B", "presetId": "mã hệ thống", "progression": "Tiến triển cụ thể" }],
+  "glossary": [{ "term": "Từ gốc", "translation": "Dịch thống nhất", "note": "" }]
 }
-
-QUY TẮC:
-1. TUYỆT ĐỐI KHÔNG dùng dấu ** hay ký hiệu Markdown trong mọi chuỗi văn bản.
-2. Xác định thật chính xác giới tính Nam / Nữ của từng nhân vật.
-3. Chỉ trả về JSON hợp lệ.`;
+QUY TẮC: TUYỆT ĐỐI KHÔNG dùng dấu ** hay Markdown! Chỉ trả JSON hợp lệ.`;
 
     parts.push({ text: prompt });
-
     for (const p of batch) {
       const origUrl = await p.getOriginalDataUrl();
       const { mimeType, base64 } = await compressImageForAI(origUrl, 768, 0.65);
       parts.push({ inline_data: { mime_type: mimeType, data: base64 } });
     }
 
-    const raw = await callGeminiRaw(settings.geminiApiKey.trim(), model, parts, {
-      temperature: 0.2,
-      fastMode: true,
-      maxOutputTokens: 4096,
-    });
+    const raw = await callGeminiWithFailover(
+      settings,
+      parts,
+      { temperature: 0.2, fastMode: true, maxOutputTokens: 4096 },
+      onKeySwitched
+    );
 
     const parsed = parseJsonSafely<RawContextScanResponse>(raw, false);
 
@@ -434,7 +475,6 @@ QUY TẮC:
     if (parsed.progressionSummary) {
       runningProgression = stripMarkdownArtifacts(parsed.progressionSummary);
     }
-
     if (Array.isArray(parsed.characters)) {
       for (const c of parsed.characters) {
         const name = stripMarkdownArtifacts(c.name || '');
@@ -453,32 +493,28 @@ QUY TẮC:
         });
       }
     }
-
     if (Array.isArray(parsed.relationships)) {
       for (const r of parsed.relationships) {
         const charA = stripMarkdownArtifacts(r.charA || '');
         const charB = stripMarkdownArtifacts(r.charB || '');
         if (!charA || !charB) continue;
-
         const key = `${charA.toLowerCase()}::${charB.toLowerCase()}`;
         const preset = getRelationshipPresetById(r.presetId || 'strangers_polite');
-        const existingRel = relMap.get(key);
-
+        const prev = relMap.get(key);
         relMap.set(key, {
-          id: existingRel?.id || `rel-${Date.now()}-${relMap.size}`,
+          id: prev?.id || `rel-${Date.now()}-${relMap.size}`,
           charA,
           charB,
           presetId: preset.id,
-          aSelf: existingRel?.aSelf || preset.aSelf,
-          aCallsB: existingRel?.aCallsB || preset.aCallsB,
-          bSelf: existingRel?.bSelf || preset.bSelf,
-          bCallsA: existingRel?.bCallsA || preset.bCallsA,
-          tone: existingRel?.tone || preset.tone,
-          progression: stripMarkdownArtifacts(r.progression || existingRel?.progression || ''),
+          aSelf: prev?.aSelf || preset.aSelf,
+          aCallsB: prev?.aCallsB || preset.aCallsB,
+          bSelf: prev?.bSelf || preset.bSelf,
+          bCallsA: prev?.bCallsA || preset.bCallsA,
+          tone: prev?.tone || preset.tone,
+          progression: stripMarkdownArtifacts(r.progression || prev?.progression || ''),
         });
       }
     }
-
     if (Array.isArray(parsed.glossary)) {
       for (const g of parsed.glossary) {
         const term = stripMarkdownArtifacts(g.term || '');
