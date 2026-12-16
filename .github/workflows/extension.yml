@@ -1,0 +1,22 @@
+name: Package Chrome Extension
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "extension/**"
+      - ".github/workflows/extension.yml"
+  workflow_dispatch:
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Upload MangaAI Extension Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangaAI-Extension
+          path: extension/
