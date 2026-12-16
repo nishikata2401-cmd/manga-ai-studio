@@ -2,32 +2,16 @@ import { MangaGenreId } from '../data/mangaGenres';
 
 export type ViewMode = 'vi' | 'bilingual' | 'hover';
 export type ReadingLayout = 'scroll' | 'single';
-
-/**
- * Hình dạng bóng thoại gốc để bo viền sáng đúng hình dáng khi bấm vào thẻ dịch:
- * - oval: Bóng thoại bầu dục / tròn truyền thống
- * - cloud: Bóng thoại suy nghĩ / gợn mây
- * - spiky: Bóng thoại hét lớn / gai nhọn
- * - rect: Hộp dẫn chuyện / khung chữ nhật
- * - bg: Thoại nằm ngoài nền tranh không có bóng thoại
- */
 export type BubbleShape = 'oval' | 'cloud' | 'spiky' | 'rect' | 'bg';
 
 export interface TextBlock {
   id: string;
-  /** Tọa độ chuẩn hóa [ymin, xmin, ymax, xmax] thang 0..1000 của ô thoại gốc */
   box: [number, number, number, number];
-  /** Hình dạng bóng thoại (mặc định oval nếu dữ liệu cũ chưa có) */
   shape?: BubbleShape;
-  /** Thoại gốc (Nhật / Anh / Trung / Hàn) */
   originalText: string;
-  /** Phiên âm hỗ trợ học (Hiragana / Pinyin) */
   reading: string;
-  /** Bản dịch tiếng Việt */
   translatedText: string;
-  /** Ghi chú ngắn về từ vựng / ngữ pháp */
   notes: string;
-  /** Độ lệch vị trí (px) nếu người dùng kéo thả thẻ dịch */
   customOffset?: { dx: number; dy: number };
 }
 
@@ -86,26 +70,25 @@ export interface StoryContext {
 
 export interface AppSettings {
   geminiApiKey: string;
+  /** Danh sách nhiều API Key dự phòng tự động chuyển đổi khi key lỗi/hết hạn mức */
+  geminiApiKeys: string[];
+  activeApiKeyIndex: number;
   geminiModel: string;
   genre: MangaGenreId;
   sourceLang: string;
   targetLang: string;
   translationStyle: string;
-  /** Khóa cứng cấm dùng mày - tao giữa nam và nữ */
   strictNoMayTao: boolean;
   includeStudyNotes: boolean;
   autoPrefetchNext: boolean;
   cardFontSize: number;
   cardOpacity: number;
-  /** Tùy chỉnh khung sáng bóng thoại khi bấm chọn */
   highlightBorderColor: string;
   highlightBorderWidth: number;
   highlightFillColor: string;
   highlightFillOpacity: number;
-  /** Màu nền đọc truyện */
   readerThemeId: string;
   customBgColor: string;
-  /** Đường dẫn thư mục lưu mặc định hiển thị */
   defaultExportRoot: string;
 }
 
@@ -114,6 +97,8 @@ export const DEFAULT_CUSTOM_RULES =
 
 export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
+  geminiApiKeys: [],
+  activeApiKeyIndex: 0,
   geminiModel: 'gemini-4-hydrogen',
   genre: 'general',
   sourceLang: 'Tự động phát hiện (Nhật / Anh / Trung / Hàn)',
