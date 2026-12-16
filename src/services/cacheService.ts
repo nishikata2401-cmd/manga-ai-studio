@@ -1,4 +1,4 @@
-import { MangaPage, TextBlock } from '../types/manga';
+import { MangaPage, StoryContext, TextBlock } from '../types/manga';
 
 const DB_NAME = 'MangaAI_CalloutReader_DB';
 const DB_VERSION = 1;
@@ -13,10 +13,11 @@ export interface CachedBookRecord {
   bookKey: string;
   bookTitle: string;
   updatedAt: number;
-  pages: Record<string, CachedPageEntry>; // key = page.name
+  pages: Record<string, CachedPageEntry>;
+  /** Ngữ cảnh cốt truyện + nhân vật + xưng hô (chỉ có khi người dùng bấm nút "Lưu") */
+  storyContext?: StoryContext;
 }
 
-/** Tạo mã định danh duy nhất cho file truyện (CBZ / PDF / thư mục ảnh) */
 export function computeBookIdentity(fileList: FileList | File[]): {
   bookKey: string;
   bookTitle: string;
@@ -73,6 +74,16 @@ export async function loadBookCache(bookKey: string): Promise<CachedBookRecord |
   }
 }
 
+async function putBookRecord(record: CachedBookRecord): Promise<void> {
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 export async function savePageToCache(
   bookKey: string,
   bookTitle: string,
@@ -86,53 +97,69 @@ export async function savePageToCache(
       updatedAt: Date.now(),
       pages: {},
     };
-
     existing.bookTitle = bookTitle;
     existing.updatedAt = Date.now();
-    existing.pages[pageName] = {
-      blocks,
-      updatedAt: Date.now(),
-    };
-
-    const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(existing);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    existing.pages[pageName] = { blocks, updatedAt: Date.now() };
+    await putBookRecord(existing);
   } catch {
-    // Bỏ qua nếu trình duyệt chặn IndexedDB (chế độ ẩn danh nghiêm ngặt)
+    // ignore
+  }
+}
+
+export async function saveBookContextToCache(
+  bookKey: string,
+  bookTitle: string,
+  context: StoryContext
+): Promise<void> {
+  try {
+    const existing = (await loadBookCache(bookKey)) || {
+      bookKey,
+      bookTitle,
+      updatedAt: Date.now(),
+      pages: {},
+    };
+    existing.bookTitle = bookTitle;
+    existing.updatedAt = Date.now();
+    existing.storyContext = context;
+    await putBookRecord(existing);
+  } catch {
+    // ignore
+  }
+}
+
+export async function deleteBookContextFromCache(bookKey: string): Promise<void> {
+  try {
+    const existing = await loadBookCache(bookKey);
+    if (!existing) return;
+    delete existing.storyContext;
+    existing.updatedAt = Date.now();
+    await putBookRecord(existing);
+  } catch {
+    // ignore
   }
 }
 
 export async function saveAllPagesToCache(
   bookKey: string,
   bookTitle: string,
-  pages: MangaPage[]
+  pages: MangaPage[],
+  storyContext?: StoryContext | null
 ): Promise<void> {
   try {
+    const existing = await loadBookCache(bookKey);
     const record: CachedBookRecord = {
       bookKey,
       bookTitle,
       updatedAt: Date.now(),
-      pages: {},
+      pages: existing?.pages ? { ...existing.pages } : {},
+      storyContext: storyContext ?? existing?.storyContext,
     };
     for (const p of pages) {
       if (p.blocks.length > 0 || p.status === 'done') {
-        record.pages[p.name] = {
-          blocks: p.blocks,
-          updatedAt: Date.now(),
-        };
+        record.pages[p.name] = { blocks: p.blocks, updatedAt: Date.now() };
       }
     }
-    const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    await putBookRecord(record);
   } catch {
     // ignore
   }
@@ -152,21 +179,23 @@ export async function clearBookCache(bookKey: string): Promise<void> {
   }
 }
 
-/** Xuất file sao lưu bản dịch (.manga-trans.json) nhẹ chỉ vài chục KB để chuyển máy */
-export function exportTranslationJson(bookKey: string, bookTitle: string, pages: MangaPage[]) {
+export function exportTranslationJson(
+  bookKey: string,
+  bookTitle: string,
+  pages: MangaPage[],
+  storyContext?: StoryContext | null
+) {
   const payload: CachedBookRecord = {
     bookKey,
     bookTitle,
     updatedAt: Date.now(),
     pages: {},
+    storyContext: storyContext || undefined,
   };
 
   for (const p of pages) {
     if (p.blocks.length > 0 || p.status === 'done') {
-      payload.pages[p.name] = {
-        blocks: p.blocks,
-        updatedAt: Date.now(),
-      };
+      payload.pages[p.name] = { blocks: p.blocks, updatedAt: Date.now() };
     }
   }
 
