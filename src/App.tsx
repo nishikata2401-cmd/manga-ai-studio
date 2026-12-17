@@ -133,7 +133,6 @@ export default function App() {
 
   const hasApiKeys = getAllApiKeys(settings).length > 0;
 
-  // Nạp toàn bộ Font chữ riêng người dùng đã lưu trong IndexedDB khi mở web
   useEffect(() => {
     void loadAllCustomFonts().then(setCustomFonts);
   }, []);
@@ -827,6 +826,9 @@ export default function App() {
               settings={settings}
               selectedBlockId={selectedBlockId}
               isBusy={isBusy}
+              onBusyChange={setIsBusy}
+              onStatusMsg={setStatusMsg}
+              onKeySwitched={handleKeyAutoSwitched}
               onActiveIndexChange={setActiveIndex}
               onSelectBlock={(pageId, blockId) => {
                 setSelectedBlockId(blockId);
@@ -834,6 +836,7 @@ export default function App() {
                 if (idx !== -1) setActiveIndex(idx);
               }}
               onUpdateBlock={handleUpdateBlock}
+              onUpdateCleanedImage={handleUpdateCleanedImage}
               onTranslatePage={(page) => void handleTranslateOne(page)}
             />
 
@@ -877,9 +880,7 @@ export default function App() {
             </div>
           )}
           <span className="hidden lg:inline text-[11px] text-zinc-500">
-            {workspaceMode === 'typeset'
-              ? 'Giữ Space: Xem bản gốc | T: Dịch trang | ←/→: Chuyển trang'
-              : 'T: Dịch | 1/2/3: Việt / Song ngữ / Luyện đọc | Esc: Bỏ chọn'}
+            Giữ Space: Xem ảnh gốc | T: Dịch trang | ←/→: Chuyển trang
           </span>
         </div>
       </footer>
