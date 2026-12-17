@@ -118,7 +118,7 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxW: number): s
   return out;
 }
 
-/** Kết xuất trang đã Xóa thoại / Redraw + Điền chữ dịch dàn bầu dục ở độ phân giải gốc 100% */
+/** Kết xuất trang đã Xóa thoại / Redraw + Điền chữ (khớp kích thước kéo thả, căn lề & Font riêng) */
 async function renderTypesetPageBlob(page: MangaPage, settings: AppSettings): Promise<Blob> {
   const img = await loadImage(page.cleanedDataUrl!);
   const w = img.naturalWidth;
@@ -140,25 +140,26 @@ async function renderTypesetPageBlob(page: MangaPage, settings: AppSettings): Pr
     const wNorm = b.typesetCenter ? b.typesetCenter.wNorm : xmax - xmin;
     const hNorm = b.typesetCenter ? b.typesetCenter.hNorm : ymax - ymin;
 
-    const boxW = Math.max(24, (wNorm / 1000) * w);
-    const boxH = Math.max(24, (hNorm / 1000) * h);
+    const boxW = Math.max(24, b.typesetSize?.w || (wNorm / 1000) * w);
+    const boxH = Math.max(24, b.typesetSize?.h || (hNorm / 1000) * h);
     const fontFamily = b.fontFamily || settings.defaultTypesetFont || 'Patrick Hand';
     const fontSize = b.fontSize || 24;
     const fontWeight = b.fontWeight || (b.isBackgroundText ? 'bold' : 'normal');
     const fontStyle = b.fontStyle || 'normal';
     const lineHeight = b.lineHeight || 1.18;
+    const textAlign = b.textAlign || 'center';
 
     ctx.save();
     ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px "${fontFamily}", sans-serif`;
-    ctx.textAlign = 'center';
+    ctx.textAlign = textAlign;
     ctx.textBaseline = 'middle';
 
     let formatted = raw;
     if (!raw.includes('\n')) {
       const shape: DialogueShape = b.textShape || (b.shape === 'rect' ? 'block' : 'ellipse');
       const measure = (word: string) => ctx.measureText(word).width;
-      const safeW = Math.max(24, boxW * 0.88);
-      const safeH = Math.max(20, boxH * 0.88);
+      const safeW = Math.max(24, boxW * 0.9);
+      const safeH = Math.max(20, boxH * 0.9);
       const maxFitH = Math.max(1, Math.floor(safeH / Math.max(1, fontSize * lineHeight)));
       const estByWidth = Math.max(1, Math.ceil(measure(raw) / safeW));
       const goal = Math.max(estByWidth, Math.min(maxFitH, preferredLines(raw)));
@@ -171,6 +172,8 @@ async function renderTypesetPageBlob(page: MangaPage, settings: AppSettings): Pr
 
     const cx = (cxNorm / 1000) * w + (b.typesetOffset?.dx || 0);
     const cy = (cyNorm / 1000) * h + (b.typesetOffset?.dy || 0);
+    const drawX =
+      textAlign === 'left' ? cx - boxW / 2 : textAlign === 'right' ? cx + boxW / 2 : cx;
     const startY = cy - totalH / 2;
 
     lines.forEach((line, i) => {
@@ -180,10 +183,10 @@ async function renderTypesetPageBlob(page: MangaPage, settings: AppSettings): Pr
         ctx.miterLimit = 2;
         ctx.lineWidth = (b.strokeWidth || 0) * 2;
         ctx.strokeStyle = b.strokeColor;
-        ctx.strokeText(line, cx, y);
+        ctx.strokeText(line, drawX, y);
       }
       ctx.fillStyle = b.textColor || '#111111';
-      ctx.fillText(line, cx, y);
+      ctx.fillText(line, drawX, y);
     });
     ctx.restore();
   }
@@ -193,11 +196,6 @@ async function renderTypesetPageBlob(page: MangaPage, settings: AppSettings): Pr
   });
 }
 
-/**
- * Kết xuất trang truyện ra PNG:
- * - Nếu trang đã chạy Xóa thoại / AI Redraw -> xuất bản Typeset trực tiếp siêu nét!
- * - Nếu trang chỉ dịch Callout 2 lề -> xuất ảnh kèm thẻ dịch 2 bên lề!
- */
 export async function renderCalloutPageBlob(
   page: MangaPage,
   viewMode: ViewMode,
