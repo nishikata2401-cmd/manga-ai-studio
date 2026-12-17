@@ -11,6 +11,7 @@ import {
   Languages,
   Layers,
   Loader2,
+  Paintbrush,
   Palette,
   PanelLeft,
   PanelRight,
@@ -28,6 +29,7 @@ import {
 import { MANGA_GENRES, MangaGenreId, READER_THEMES } from './data/mangaGenres';
 import {
   AppSettings,
+  AppWorkspaceMode,
   DEFAULT_SETTINGS,
   MangaPage,
   ReadingLayout,
@@ -37,6 +39,7 @@ import {
 } from './types/manga';
 import { loadMangaFiles } from './services/fileLoader';
 import { getAllApiKeys, translateMangaPageWithGemini } from './services/geminiService';
+import { cleanAndPrepareTypesetPage, redrawSingleBlock } from './services/mangaCleanService';
 import {
   clearBookCache,
   computeBookIdentity,
@@ -49,6 +52,7 @@ import {
 } from './services/cacheService';
 import { SidebarPages } from './components/SidebarPages';
 import { CalloutReader } from './components/CalloutReader';
+import { TypesetCanvas } from './components/TypesetCanvas';
 import { StudyPanel } from './components/StudyPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { ContextModal } from './components/ContextModal';
@@ -96,6 +100,8 @@ export default function App() {
   const [activeIndex, setActiveIndex] = useState(0);
   const [scrollRequestToken, setScrollRequestToken] = useState(0);
 
+  // 2 chế độ: 'callout' (Thẻ nổi 2 lề) | 'typeset' (Xóa thoại + Gemini AI Redraw + Điền chữ trực tiếp)
+  const [workspaceMode, setWorkspaceMode] = useState<AppWorkspaceMode>('callout');
   const [readingLayout, setReadingLayout] = useState<ReadingLayout>('scroll');
   const [viewMode, setViewMode] = useState<ViewMode>('vi');
   const [zoom, setZoom] = useState(1);
@@ -111,7 +117,7 @@ export default function App() {
   const [batchRunning, setBatchRunning] = useState(false);
   const batchStopRef = useRef(false);
   const prefetchingIdsRef = useRef<Set<string>>(new Set());
-  const [statusMsg, setStatusMsg] = useState('Sẵn sàng. Mở file CBZ, PDF hoặc ảnh truyện để đọc.');
+  const [statusMsg, setStatusMsg] = useState('Sẵn sàng. Mở file CBZ, PDF hoặc ảnh truyện để đọc hoặc Redraw.');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importJsonRef = useRef<HTMLInputElement>(null);
@@ -152,7 +158,7 @@ export default function App() {
   }, []);
 
   const translatePage = useCallback(
-    async (page: MangaPage, silent = false) => {
+    async (page: MangaPage, silent = false): Promise<TextBlock[]> => {
       if (getAllApiKeys(settings).length === 0) {
         if (!silent) setSettingsOpen(true);
         throw new Error('Vui lòng thêm ít nhất 1 Gemini API Key.');
@@ -160,7 +166,7 @@ export default function App() {
 
       updatePageById(page.id, (p) => ({ ...p, status: 'processing', errorMessage: undefined }));
       if (!silent) {
-        setStatusMsg(`Đang dịch trang #${page.index + 1} (${settings.geminiModel})...`);
+        setStatusMsg(`Đang OCR & dịch trang #${page.index + 1} (${settings.geminiModel})...`);
       }
 
       try {
@@ -192,6 +198,7 @@ export default function App() {
         if (!silent) {
           setStatusMsg(`Đã dịch & tự lưu trang #${page.index + 1}: ${blocks.length} ô thoại.`);
         }
+        return blocks;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         updatePageById(page.id, (p) => ({ ...p, status: 'error', errorMessage: msg }));
@@ -202,8 +209,98 @@ export default function App() {
     [settings, bookInfo, storyContext, updatePageById, handleKeyAutoSwitched]
   );
 
+  // Quy trình trọn gói: OCR+Dịch (nếu chưa dịch) -> Xóa bóng thoại giữ viền + Gemini AI Redraw nền -> Điền chữ dàn bầu dục!
+  const handleAutoCleanAndTypeset = useCallback(
+    async (page: MangaPage) => {
+      if (isBusy) return;
+      if (!hasApiKeys) {
+        setSettingsOpen(true);
+        return;
+      }
+      setIsBusy(true);
+      try {
+        let blocks = page.blocks;
+        if (blocks.length === 0) {
+          blocks = await translatePage(page, false);
+        }
+        if (blocks.length === 0) {
+          setStatusMsg(`Trang #${page.index + 1} không phát hiện khung thoại nào.`);
+          return;
+        }
+
+        const origUrl = await page.getOriginalDataUrl();
+        const res = await cleanAndPrepareTypesetPage(
+          origUrl,
+          blocks,
+          settings,
+          (msg) => setStatusMsg(`Trang #${page.index + 1}: ${msg}`),
+          handleKeyAutoSwitched
+        );
+
+        updatePageById(page.id, (p) => ({
+          ...p,
+          cleanedDataUrl: res.cleanedDataUrl,
+          blocks: res.updatedBlocks,
+          status: 'done',
+        }));
+
+        if (bookInfo.bookKey) {
+          await savePageToCache(bookInfo.bookKey, bookInfo.bookTitle, page.name, res.updatedBlocks);
+        }
+
+        const summary = `Hoàn tất trang #${page.index + 1}: ${res.solidCount} bóng thoại (0 API) + ${res.redrawCount} vùng AI Redraw!`;
+        setStatusMsg(res.warning ? `${summary} Lưu ý Redraw: ${res.warning}` : summary);
+      } catch (err) {
+        setStatusMsg(`Lỗi Redraw & Typeset: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [isBusy, hasApiKeys, translatePage, settings, handleKeyAutoSwitched, updatePageById, bookInfo]
+  );
+
+  // Chạy Gemini AI Redraw lại riêng 1 ô thoại bất kỳ
+  const handleRedrawSingleBlock = useCallback(
+    async (page: MangaPage, block: TextBlock) => {
+      if (isBusy) return;
+      if (!hasApiKeys) {
+        setSettingsOpen(true);
+        return;
+      }
+      setIsBusy(true);
+      setStatusMsg(`Đang dùng ${settings.redrawModel} Redraw riêng ô thoại này...`);
+      try {
+        const baseSrc = page.cleanedDataUrl || (await page.getOriginalDataUrl());
+        const nextCleaned = await redrawSingleBlock(baseSrc, block, settings, handleKeyAutoSwitched);
+        updatePageById(page.id, (p) => ({
+          ...p,
+          cleanedDataUrl: nextCleaned,
+          blocks: p.blocks.map((b) =>
+            b.id === block.id
+              ? { ...b, isBackgroundText: true, strokeColor: b.strokeColor || '#ffffff', strokeWidth: b.strokeWidth ?? 3 }
+              : b
+          ),
+        }));
+        setStatusMsg('✓ Đã AI Redraw xong ô thoại này!');
+      } catch (err) {
+        setStatusMsg(`Lỗi AI Redraw: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [isBusy, hasApiKeys, settings, handleKeyAutoSwitched, updatePageById]
+  );
+
+  const handleResetCleanedImage = useCallback(
+    (page: MangaPage) => {
+      updatePageById(page.id, (p) => ({ ...p, cleanedDataUrl: undefined }));
+      setStatusMsg(`Đã khôi phục ảnh gốc cho trang #${page.index + 1}.`);
+    },
+    [updatePageById]
+  );
+
   useEffect(() => {
-    if (!settings.autoPrefetchNext || !hasApiKeys || batchRunning) return;
+    if (!settings.autoPrefetchNext || !hasApiKeys || batchRunning || workspaceMode !== 'callout') return;
     const nextPage = pages[activeIndex + 1];
     if (!nextPage || nextPage.status !== 'idle' || nextPage.blocks.length > 0) return;
     if (prefetchingIdsRef.current.has(nextPage.id)) return;
@@ -214,14 +311,13 @@ export default function App() {
       .finally(() => {
         prefetchingIdsRef.current.delete(nextPage.id);
       });
-  }, [activeIndex, pages, settings.autoPrefetchNext, hasApiKeys, batchRunning, translatePage]);
+  }, [activeIndex, pages, settings.autoPrefetchNext, hasApiKeys, batchRunning, workspaceMode, translatePage]);
 
   useEffect(() => {
     const isTyping = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
       if (!el) return false;
-      const tag = el.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+      return ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -240,10 +336,14 @@ export default function App() {
       } else if (e.key === '3') {
         setViewMode('hover');
       } else if ((e.key === 't' || e.key === 'T') && activePage && !isBusy) {
-        setIsBusy(true);
-        translatePage(activePage)
-          .catch(() => {})
-          .finally(() => setIsBusy(false));
+        if (workspaceMode === 'typeset') {
+          void handleAutoCleanAndTypeset(activePage);
+        } else {
+          setIsBusy(true);
+          translatePage(activePage)
+            .catch(() => {})
+            .finally(() => setIsBusy(false));
+        }
       }
     };
 
@@ -254,12 +354,14 @@ export default function App() {
     activeIndex,
     activePage,
     isBusy,
+    workspaceMode,
     contextModalOpen,
     settingsOpen,
     exportModalOpen,
     batchModalOpen,
     jumpToPage,
     translatePage,
+    handleAutoCleanAndTypeset,
   ]);
 
   const handleOpenFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -298,13 +400,11 @@ export default function App() {
       }
 
       const ctxMsg = cached?.storyContext ? ' + đã nạp Ngữ cảnh nhân vật' : '';
-      if (restoredCount > 0 || cached?.storyContext) {
-        setStatusMsg(
-          `Đã mở ${mergedPages.length} trang — khôi phục ${restoredCount} trang đã dịch${ctxMsg}!`
-        );
-      } else {
-        setStatusMsg(`Đã mở "${identity.bookTitle}" (${mergedPages.length} trang).`);
-      }
+      setStatusMsg(
+        restoredCount > 0 || cached?.storyContext
+          ? `Đã mở ${mergedPages.length} trang — khôi phục ${restoredCount} trang đã dịch${ctxMsg}!`
+          : `Đã mở "${identity.bookTitle}" (${mergedPages.length} trang).`
+      );
     } catch (err) {
       setStatusMsg(`Lỗi mở file: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -316,6 +416,10 @@ export default function App() {
   const handleTranslateOne = useCallback(
     async (page: MangaPage) => {
       if (isBusy) return;
+      if (workspaceMode === 'typeset') {
+        await handleAutoCleanAndTypeset(page);
+        return;
+      }
       setIsBusy(true);
       try {
         await translatePage(page);
@@ -325,7 +429,7 @@ export default function App() {
         setIsBusy(false);
       }
     },
-    [isBusy, translatePage]
+    [isBusy, workspaceMode, handleAutoCleanAndTypeset, translatePage]
   );
 
   const runBatchTranslate = async (
@@ -344,12 +448,14 @@ export default function App() {
     for (let i = startIndex; i <= endIndex; i++) {
       const p = pagesRef.current[i];
       if (!p) continue;
-      if (skipCached && p.status === 'done' && p.blocks.length > 0) continue;
+      if (skipCached && p.status === 'done' && p.blocks.length > 0 && (workspaceMode !== 'typeset' || Boolean(p.cleanedDataUrl))) {
+        continue;
+      }
       queue.push(p);
     }
 
     if (queue.length === 0) {
-      setStatusMsg('Tất cả các trang trong phạm vi này đều đã có bản dịch lưu sẵn!');
+      setStatusMsg('Tất cả các trang trong phạm vi này đều đã xử lý xong!');
       return;
     }
 
@@ -358,7 +464,7 @@ export default function App() {
     setIsBusy(true);
 
     try {
-      const step = Math.max(1, Math.min(3, concurrency));
+      const step = workspaceMode === 'typeset' ? 1 : Math.max(1, Math.min(3, concurrency));
       for (let i = 0; i < queue.length; i += step) {
         if (batchStopRef.current) {
           setStatusMsg('Đã dừng dịch hàng loạt.');
@@ -366,15 +472,36 @@ export default function App() {
         }
         const chunk = queue.slice(i, i + step);
         setStatusMsg(
-          `Đang dịch hàng loạt trang ${chunk.map((p) => `#${p.index + 1}`).join(', ')} (${Math.min(
+          `Đang xử lý trang ${chunk.map((p) => `#${p.index + 1}`).join(', ')} (${Math.min(
             queue.length,
             i + chunk.length
           )}/${queue.length})...`
         );
-        await Promise.allSettled(chunk.map((p) => translatePage(p, true)));
+
+        await Promise.allSettled(
+          chunk.map(async (p) => {
+            let blks = p.blocks;
+            if (!blks.length || !skipCached) {
+              blks = await translatePage(p, true);
+            }
+            if (workspaceMode === 'typeset' && blks.length > 0) {
+              const origUrl = await p.getOriginalDataUrl();
+              const res = await cleanAndPrepareTypesetPage(origUrl, blks, settings, undefined, handleKeyAutoSwitched);
+              updatePageById(p.id, (cur) => ({
+                ...cur,
+                cleanedDataUrl: res.cleanedDataUrl,
+                blocks: res.updatedBlocks,
+                status: 'done',
+              }));
+              if (bookInfo.bookKey) {
+                await savePageToCache(bookInfo.bookKey, bookInfo.bookTitle, p.name, res.updatedBlocks);
+              }
+            }
+          })
+        );
       }
       if (!batchStopRef.current) {
-        setStatusMsg(`Hoàn tất dịch hàng loạt ${queue.length} trang!`);
+        setStatusMsg(`Hoàn tất xử lý hàng loạt ${queue.length} trang!`);
       }
     } finally {
       setBatchRunning(false);
@@ -403,15 +530,19 @@ export default function App() {
     [bookInfo]
   );
 
-  const handleDeleteBlock = (blockId: string) => {
-    if (!activePage) return;
-    const nextBlocks = activePage.blocks.filter((b) => b.id !== blockId);
-    updatePageById(activePage.id, (p) => ({ ...p, blocks: nextBlocks }));
-    if (selectedBlockId === blockId) setSelectedBlockId(null);
-    if (bookInfo.bookKey) {
-      void savePageToCache(bookInfo.bookKey, bookInfo.bookTitle, activePage.name, nextBlocks);
-    }
-  };
+  const handleDeleteBlockByPage = useCallback(
+    (pageId: string, blockId: string) => {
+      const target = pagesRef.current.find((p) => p.id === pageId);
+      if (!target) return;
+      const nextBlocks = target.blocks.filter((b) => b.id !== blockId);
+      updatePageById(pageId, (p) => ({ ...p, blocks: nextBlocks }));
+      if (selectedBlockId === blockId) setSelectedBlockId(null);
+      if (bookInfo.bookKey) {
+        void savePageToCache(bookInfo.bookKey, bookInfo.bookTitle, target.name, nextBlocks);
+      }
+    },
+    [bookInfo, selectedBlockId, updatePageById]
+  );
 
   const handleResetAllPositions = () => {
     if (!activePage) return;
@@ -457,7 +588,9 @@ export default function App() {
     const ok = window.confirm('Xóa toàn bộ bản dịch & ngữ cảnh đã lưu của bộ truyện hiện tại?');
     if (!ok) return;
     await clearBookCache(bookInfo.bookKey);
-    setPages((prev) => prev.map((p) => ({ ...p, blocks: [], status: 'idle', fromCache: false })));
+    setPages((prev) =>
+      prev.map((p) => ({ ...p, blocks: [], cleanedDataUrl: undefined, status: 'idle', fromCache: false }))
+    );
     setStoryContext(null);
     setContextSavedPermanently(false);
     setStatusMsg('Đã xóa bộ nhớ lưu của bộ truyện này.');
@@ -511,6 +644,28 @@ export default function App() {
             <FolderOpen className="w-4 h-4 text-sky-400" /> Mở
           </button>
 
+          {/* Chuyển đổi 2 chế độ: Thẻ 2 lề <-> Redraw & Typeset trực tiếp lên tranh */}
+          <div className="flex bg-zinc-950 rounded-lg p-0.5 border border-zinc-700 text-xs">
+            <button
+              onClick={() => setWorkspaceMode('callout')}
+              className={`px-2 py-1 rounded-md font-semibold transition ${
+                workspaceMode === 'callout' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+              title="Đọc truyện với thẻ dịch nổi 2 bên lề (giữ nguyên chữ gốc)"
+            >
+              Thẻ 2 lề
+            </button>
+            <button
+              onClick={() => setWorkspaceMode('typeset')}
+              className={`px-2 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
+                workspaceMode === 'typeset' ? 'bg-amber-500 text-zinc-950' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+              title="Xóa thoại giữ viền + Gemini AI Redraw nền + Điền chữ dàn bầu dục lên tranh"
+            >
+              <Paintbrush className="w-3.5 h-3.5" /> Redraw &amp; Typeset
+            </button>
+          </div>
+
           <select
             value={settings.genre}
             onChange={(e) => setSettings({ ...settings, genre: e.target.value as MangaGenreId })}
@@ -519,7 +674,6 @@ export default function App() {
                 ? 'bg-pink-950/60 border-pink-500/50 text-pink-200'
                 : 'bg-zinc-950 border-zinc-700 text-amber-200'
             }`}
-            title="Chọn thể loại truyện để AI dịch đúng sắc thái & xưng hô"
           >
             {MANGA_GENRES.map((g) => (
               <option key={g.id} value={g.id} className="bg-zinc-900 text-zinc-100">
@@ -531,14 +685,13 @@ export default function App() {
           <button
             onClick={() => setContextModalOpen(true)}
             disabled={pages.length === 0}
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 border transition disabled:opacity-40 ${
+            className={`px-2 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 border transition disabled:opacity-40 ${
               storyContext
                 ? contextSavedPermanently
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                   : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                 : 'bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700'
             }`}
-            title="Quét ngữ cảnh cốt truyện, nhân vật & bảng xưng hô"
           >
             <BookMarked className="w-3.5 h-3.5" /> Ngữ cảnh
           </button>
@@ -547,14 +700,9 @@ export default function App() {
             onClick={() => activePage && void handleTranslateOne(activePage)}
             disabled={!activePage || isBusy}
             className="px-2.5 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-40 rounded-lg text-xs font-semibold flex items-center gap-1 text-white shadow"
-            title="Dịch trang hiện tại (Phím T)"
           >
-            {isBusy && !batchRunning ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Wand2 className="w-3.5 h-3.5" />
-            )}
-            Dịch
+            {isBusy && !batchRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+            {workspaceMode === 'typeset' ? 'Redraw & Dịch' : 'Dịch'}
           </button>
 
           {!batchRunning ? (
@@ -573,9 +721,7 @@ export default function App() {
             </button>
           ) : (
             <button
-              onClick={() => {
-                batchStopRef.current = true;
-              }}
+              onClick={() => { batchStopRef.current = true; }}
               className="px-2 py-1.5 bg-rose-600 hover:bg-rose-500 rounded-lg text-xs font-semibold text-white flex items-center gap-1"
             >
               <Square className="w-3.5 h-3.5" /> Dừng
@@ -583,70 +729,60 @@ export default function App() {
           )}
         </div>
 
-        {/* Giữa: 3 chế độ hiển thị + Cuộn dọc / Từng trang + Zoom */}
+        {/* Giữa: Hiển thị & Zoom */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="flex bg-zinc-950 rounded-lg p-0.5 border border-zinc-800 text-xs">
-            <button
-              onClick={() => setViewMode('vi')}
-              className={`px-2 py-1 rounded-md flex items-center gap-1 ${
-                viewMode === 'vi' ? 'bg-sky-600 text-white font-semibold' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-              title="Chỉ Tiếng Việt (Phím 1)"
-            >
-              <Eye className="w-3.5 h-3.5" /> Việt
-            </button>
-            <button
-              onClick={() => setViewMode('bilingual')}
-              className={`px-2 py-1 rounded-md flex items-center gap-1 ${
-                viewMode === 'bilingual'
-                  ? 'bg-amber-500 text-zinc-950 font-semibold'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-              title="Song ngữ Gốc + Việt (Phím 2)"
-            >
-              <Languages className="w-3.5 h-3.5" /> Song ngữ
-            </button>
-            <button
-              onClick={() => setViewMode('hover')}
-              className={`px-2 py-1 rounded-md flex items-center gap-1 ${
-                viewMode === 'hover'
-                  ? 'bg-emerald-600 text-white font-semibold'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-              title="Luyện đọc — rê chuột vào bóng thoại mới hiện dịch (Phím 3)"
-            >
-              <EyeOff className="w-3.5 h-3.5" /> Luyện đọc
-            </button>
-          </div>
+          {workspaceMode === 'callout' && (
+            <>
+              <div className="flex bg-zinc-950 rounded-lg p-0.5 border border-zinc-800 text-xs">
+                <button
+                  onClick={() => setViewMode('vi')}
+                  className={`px-2 py-1 rounded-md flex items-center gap-1 ${
+                    viewMode === 'vi' ? 'bg-sky-600 text-white font-semibold' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" /> Việt
+                </button>
+                <button
+                  onClick={() => setViewMode('bilingual')}
+                  className={`px-2 py-1 rounded-md flex items-center gap-1 ${
+                    viewMode === 'bilingual' ? 'bg-amber-500 text-zinc-950 font-semibold' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Languages className="w-3.5 h-3.5" /> Song ngữ
+                </button>
+                <button
+                  onClick={() => setViewMode('hover')}
+                  className={`px-2 py-1 rounded-md flex items-center gap-1 ${
+                    viewMode === 'hover' ? 'bg-emerald-600 text-white font-semibold' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <EyeOff className="w-3.5 h-3.5" /> Luyện đọc
+                </button>
+              </div>
 
-          <button
-            onClick={() => setReadingLayout((m) => (m === 'scroll' ? 'single' : 'scroll'))}
-            className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-xs flex items-center gap-1 text-zinc-200 border border-zinc-700"
-            title="Đổi chế độ Cuộn dọc Webtoon / Từng trang"
-          >
-            {readingLayout === 'scroll' ? (
-              <>
-                <Rows3 className="w-3.5 h-3.5 text-sky-400" /> Dọc
-              </>
-            ) : (
-              <>
-                <FileText className="w-3.5 h-3.5 text-amber-400" /> Trang
-              </>
-            )}
-          </button>
+              <button
+                onClick={() => setReadingLayout((m) => (m === 'scroll' ? 'single' : 'scroll'))}
+                className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-xs flex items-center gap-1 text-zinc-200 border border-zinc-700"
+              >
+                {readingLayout === 'scroll' ? (
+                  <>
+                    <Rows3 className="w-3.5 h-3.5 text-sky-400" /> Dọc
+                  </>
+                ) : (
+                  <>
+                    <FileText className="w-3.5 h-3.5 text-amber-400" /> Trang
+                  </>
+                )}
+              </button>
+            </>
+          )}
 
           <div className="flex items-center gap-0.5 bg-zinc-950 rounded-lg px-1 py-0.5 border border-zinc-800">
-            <button
-              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))}
-              className="p-1 text-zinc-400 hover:text-white"
-            >
+            <button onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))} className="p-1 text-zinc-400 hover:text-white">
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
             <span className="text-[11px] w-9 text-center text-zinc-300">{Math.round(zoom * 100)}%</span>
-            <button
-              onClick={() => setZoom((z) => Math.min(2.0, Number((z + 0.1).toFixed(2))))}
-              className="p-1 text-zinc-400 hover:text-white"
-            >
+            <button onClick={() => setZoom((z) => Math.min(2.0, Number((z + 0.1).toFixed(2))))} className="p-1 text-zinc-400 hover:text-white">
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -657,9 +793,7 @@ export default function App() {
           <button
             onClick={() => setThemeMenuOpen((o) => !o)}
             className={`p-1.5 rounded-lg border ${
-              themeMenuOpen
-                ? 'bg-sky-600 border-sky-500 text-white'
-                : 'bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700'
+              themeMenuOpen ? 'bg-sky-600 border-sky-500 text-white' : 'bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700'
             }`}
             title="Đổi màu nền đọc truyện"
           >
@@ -670,7 +804,6 @@ export default function App() {
             onClick={() => setExportModalOpen(true)}
             disabled={pages.length === 0}
             className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 rounded-lg text-xs font-semibold text-white flex items-center gap-1 shadow"
-            title="Lưu & Xuất file vào C:\Users\Admin\Downloads\Manga\Translated\<A>"
           >
             <Save className="w-3.5 h-3.5" /> Lưu / Xuất
           </button>
@@ -688,29 +821,27 @@ export default function App() {
             onClick={handleClearBookCache}
             disabled={translatedCount === 0 && !storyContext}
             className="p-1.5 bg-zinc-800 hover:bg-rose-600/30 disabled:opacity-30 rounded-lg text-zinc-400 hover:text-rose-300"
-            title="Xóa bản dịch & ngữ cảnh đã lưu của truyện này"
+            title="Xóa bản dịch & ngữ cảnh đã lưu"
           >
             <Trash2 className="w-4 h-4" />
           </button>
 
-          <button
-            onClick={() => setShowStudyPanel((s) => !s)}
-            className={`p-1.5 rounded-lg border ${
-              showStudyPanel
-                ? 'bg-sky-600 border-sky-500 text-white'
-                : 'bg-zinc-800 border-zinc-700 text-zinc-300 hover:text-white'
-            }`}
-            title="Bật/tắt Bảng hội thoại song ngữ & Chỉnh sửa"
-          >
-            <PanelRight className="w-4 h-4" />
-          </button>
+          {workspaceMode === 'callout' && (
+            <button
+              onClick={() => setShowStudyPanel((s) => !s)}
+              className={`p-1.5 rounded-lg border ${
+                showStudyPanel ? 'bg-sky-600 border-sky-500 text-white' : 'bg-zinc-800 border-zinc-700 text-zinc-300'
+              }`}
+              title="Bật/tắt Bảng hội thoại song ngữ"
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+          )}
 
           <button
             onClick={() => setSettingsOpen(true)}
             className={`px-2 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
-              hasApiKeys
-                ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
-                : 'bg-amber-500 text-zinc-950 animate-pulse'
+              hasApiKeys ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200' : 'bg-amber-500 text-zinc-950 animate-pulse'
             }`}
           >
             <Settings className="w-4 h-4" /> Cài đặt
@@ -732,10 +863,7 @@ export default function App() {
                   : 'border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-zinc-500'
               }`}
             >
-              <span
-                className="w-3 h-3 rounded-full border border-white/30"
-                style={{ backgroundColor: t.swatch }}
-              />
+              <span className="w-3 h-3 rounded-full border border-white/30" style={{ backgroundColor: t.swatch }} />
               {t.label}
             </button>
           ))}
@@ -743,9 +871,7 @@ export default function App() {
             <input
               type="color"
               value={settings.customBgColor}
-              onChange={(e) =>
-                setSettings({ ...settings, readerThemeId: 'custom', customBgColor: e.target.value })
-              }
+              onChange={(e) => setSettings({ ...settings, readerThemeId: 'custom', customBgColor: e.target.value })}
               className="w-3.5 h-3.5 rounded bg-transparent cursor-pointer"
             />
             Tự chọn
@@ -753,43 +879,61 @@ export default function App() {
         </div>
       )}
 
-      {/* Khu vực đọc chính */}
+      {/* Khu vực làm việc chính */}
       <div className="flex-1 flex min-h-0">
         {showSidebar && (
           <SidebarPages pages={pages} activeIndex={activeIndex} onSelectPage={jumpToPage} />
         )}
 
-        <CalloutReader
-          pages={pages}
-          activeIndex={activeIndex}
-          scrollRequestToken={scrollRequestToken}
-          readingLayout={readingLayout}
-          viewMode={viewMode}
-          zoom={zoom}
-          settings={settings}
-          selectedBlockId={selectedBlockId}
-          isBusy={isBusy}
-          onActiveIndexChange={setActiveIndex}
-          onSelectBlock={(pageId, blockId) => {
-            setSelectedBlockId(blockId);
-            const idx = pages.findIndex((p) => p.id === pageId);
-            if (idx !== -1) setActiveIndex(idx);
-          }}
-          onUpdateBlock={handleUpdateBlock}
-          onTranslatePage={(page) => void handleTranslateOne(page)}
-        />
-
-        {showStudyPanel && (
-          <StudyPanel
+        {workspaceMode === 'typeset' ? (
+          <TypesetCanvas
             page={activePage}
-            selectedBlockId={selectedBlockId}
-            onSelectBlock={setSelectedBlockId}
-            onUpdateBlock={(blockId, patch) => {
-              if (activePage) handleUpdateBlock(activePage.id, blockId, patch);
-            }}
-            onDeleteBlock={handleDeleteBlock}
-            onResetAllPositions={handleResetAllPositions}
+            zoom={zoom}
+            settings={settings}
+            isBusy={isBusy}
+            onUpdateBlock={handleUpdateBlock}
+            onDeleteBlock={handleDeleteBlockByPage}
+            onAutoCleanAndTypeset={(p) => void handleAutoCleanAndTypeset(p)}
+            onRedrawSingleBlock={(p, b) => void handleRedrawSingleBlock(p, b)}
+            onResetCleanedImage={handleResetCleanedImage}
           />
+        ) : (
+          <>
+            <CalloutReader
+              pages={pages}
+              activeIndex={activeIndex}
+              scrollRequestToken={scrollRequestToken}
+              readingLayout={readingLayout}
+              viewMode={viewMode}
+              zoom={zoom}
+              settings={settings}
+              selectedBlockId={selectedBlockId}
+              isBusy={isBusy}
+              onActiveIndexChange={setActiveIndex}
+              onSelectBlock={(pageId, blockId) => {
+                setSelectedBlockId(blockId);
+                const idx = pages.findIndex((p) => p.id === pageId);
+                if (idx !== -1) setActiveIndex(idx);
+              }}
+              onUpdateBlock={handleUpdateBlock}
+              onTranslatePage={(page) => void handleTranslateOne(page)}
+            />
+
+            {showStudyPanel && (
+              <StudyPanel
+                page={activePage}
+                selectedBlockId={selectedBlockId}
+                onSelectBlock={setSelectedBlockId}
+                onUpdateBlock={(blockId, patch) => {
+                  if (activePage) handleUpdateBlock(activePage.id, blockId, patch);
+                }}
+                onDeleteBlock={(blockId) => {
+                  if (activePage) handleDeleteBlockByPage(activePage.id, blockId);
+                }}
+                onResetAllPositions={handleResetAllPositions}
+              />
+            )}
+          </>
         )}
       </div>
 
@@ -823,7 +967,9 @@ export default function App() {
             </div>
           )}
           <span className="hidden lg:inline text-[11px] text-zinc-500">
-            <b>T</b>: Dịch | <b>1/2/3</b>: Việt / Song ngữ / Luyện đọc | <b>Esc</b>: Bỏ chọn khung
+            {workspaceMode === 'typeset'
+              ? 'Giữ Space: Xem bản gốc | T: Redraw & Dịch | ←/→: Chuyển trang'
+              : 'T: Dịch | 1/2/3: Việt / Song ngữ / Luyện đọc | Esc: Bỏ chọn'}
           </span>
         </div>
       </footer>
@@ -860,9 +1006,7 @@ export default function App() {
           setStatusMsg('Đã lưu vĩnh viễn Ngữ cảnh & Bảng xưng hô cho bộ truyện này.');
         }}
         onDeletePermanentContext={async () => {
-          if (bookInfo.bookKey) {
-            await deleteBookContextFromCache(bookInfo.bookKey);
-          }
+          if (bookInfo.bookKey) await deleteBookContextFromCache(bookInfo.bookKey);
           setContextSavedPermanently(false);
           setStatusMsg('Đã xóa Ngữ cảnh.');
         }}
