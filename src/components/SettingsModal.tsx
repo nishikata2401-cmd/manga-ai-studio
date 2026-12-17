@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   KeyRound,
   Loader2,
+  Paintbrush,
   Palette,
   Plus,
   RefreshCw,
@@ -13,7 +14,7 @@ import {
 } from 'lucide-react';
 import { getGenrePreset, MANGA_GENRES, MangaGenreId, READER_THEMES } from '../data/mangaGenres';
 import { getAllApiKeys, maskApiKey } from '../services/geminiService';
-import { AppSettings } from '../types/manga';
+import { AppSettings, TYPESET_FONTS } from '../types/manga';
 
 interface SettingsModalProps {
   open: boolean;
@@ -29,6 +30,14 @@ const PRESET_MODELS = [
   'gemini-3.8-flash',
   'gemini-4-neon',
   'gemini-4-carbon',
+];
+
+const REDRAW_MODELS = [
+  'gemini-nano-banana-3',
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-image',
+  'gemini-3.1-flash-lite-image',
+  'gemini-3-pro-image',
 ];
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -65,7 +74,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
-  // Hỗ trợ thêm 1 key hoặc dán nhiều key cùng lúc (phân tách bởi xuống dòng, dấu phẩy hoặc khoảng trắng)
   const handleAddKeys = () => {
     const parsed = newKeyInput
       .split(/[\n,\s]+/)
@@ -106,13 +114,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       setFetchedModels(list);
       setModelMsg(`Tìm thấy ${list.length} model khả dụng từ Key #${activeIdx + 1}.`);
-      if (list.length > 0 && !list.includes(settings.geminiModel)) {
-        const preferred =
-          list.find((m) => m === 'gemini-4-hydrogen') ||
-          list.find((m) => m === 'gemini-3.5-flash-lite') ||
-          list[0];
-        onChange({ ...settings, geminiModel: preferred });
-      }
     } catch (err) {
       setModelMsg(`Lỗi tải model: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -127,21 +128,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-zinc-900 border border-zinc-700 rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800">
-          <h2 className="text-base font-bold text-zinc-100">Cài đặt Đa API Key, Thể loại &amp; Giao diện</h2>
+          <h2 className="text-base font-bold text-zinc-100">Cài đặt API, Redraw, Thể loại &amp; Giao diện</h2>
           <button onClick={onClose} className="p-1 text-zinc-400 hover:text-white rounded-lg">
             <X className="w-5 h-5" />
           </button>
         </div>
 
         <div className="p-5 space-y-5 max-h-[78vh] overflow-y-auto text-sm">
-          {/* Quản lý Nhiều Gemini API Key (Tự động chuyển đổi khi key lỗi) */}
+          {/* Danh sách Nhiều Gemini API Key */}
           <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-zinc-800 space-y-3 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-bold text-sky-300 flex items-center gap-1.5">
                 <KeyRound className="w-4 h-4" /> Danh sách Gemini API Key ({keys.length})
               </span>
               <span className="text-[11px] text-emerald-400">
-                Tự động đổi Key khác khi gặp lỗi 429 / hết quota
+                Tự đổi Key khác khi lỗi 429 / hết quota
               </span>
             </div>
 
@@ -182,7 +183,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         type="button"
                         onClick={() => updateKeyList(keys, idx)}
                         className="flex items-center gap-2 text-left flex-1 min-w-0"
-                        title="Click để chọn làm Key ưu tiên chạy trước"
                       >
                         <span className="font-bold text-zinc-400">#{idx + 1}</span>
                         <span className="font-mono text-zinc-100 truncate">{maskApiKey(k)}</span>
@@ -196,7 +196,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         type="button"
                         onClick={() => handleRemoveKey(idx)}
                         className="p-1 text-zinc-500 hover:text-rose-400"
-                        title="Xóa Key này"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -207,10 +206,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Model Gemini */}
+          {/* Model OCR / Dịch */}
           <div className="space-y-2 text-xs">
             <div className="flex items-center justify-between">
-              <label className="font-semibold text-zinc-300">Model Gemini</label>
+              <label className="font-semibold text-zinc-300">Model Gemini (OCR &amp; Dịch thoại)</label>
               <button
                 type="button"
                 onClick={fetchLiveModels}
@@ -252,6 +251,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {modelMsg && <p className="text-[11px] text-emerald-400">{modelMsg}</p>}
           </div>
 
+          {/* Model AI Redraw nền tranh & Font Typeset */}
+          <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-amber-500/30 space-y-2.5 text-xs">
+            <span className="font-bold text-amber-300 flex items-center gap-1.5">
+              <Paintbrush className="w-4 h-4" /> Model Gemini AI Redraw (Xóa chữ trên nền tranh &amp; vẽ lại nền)
+            </span>
+            <input
+              type="text"
+              value={settings.redrawModel}
+              onChange={(e) => onChange({ ...settings, redrawModel: e.target.value })}
+              placeholder="gemini-nano-banana-3"
+              className="w-full px-3 py-1.5 bg-zinc-900 border border-zinc-700 rounded-lg text-zinc-100 focus:outline-none focus:border-amber-500"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {REDRAW_MODELS.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onChange({ ...settings, redrawModel: id })}
+                  className={`px-2 py-0.5 rounded text-[11px] border transition ${
+                    settings.redrawModel === id
+                      ? 'bg-amber-500 border-amber-400 text-zinc-950 font-semibold'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {id}
+                </button>
+              ))}
+            </div>
+            <div className="pt-1">
+              <label className="block text-[11px] text-zinc-400 mb-1">Font chữ Typeset mặc định (khi điền vào bóng thoại)</label>
+              <select
+                value={settings.defaultTypesetFont}
+                onChange={(e) => onChange({ ...settings, defaultTypesetFont: e.target.value })}
+                className="w-full px-2.5 py-1.5 bg-zinc-900 border border-zinc-700 rounded-lg text-zinc-100"
+              >
+                {TYPESET_FONTS.map((f) => (
+                  <option key={f.value} value={f.value}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           {/* Thể loại truyện & Chặn mày-tao */}
           <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-zinc-800 space-y-3 text-xs">
             <div className="flex items-center justify-between gap-2">
@@ -288,7 +331,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Khung sáng bóng thoại */}
           <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-zinc-800 space-y-3 text-xs">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-sky-300">Khung sáng bóng thoại gốc (khi bấm thẻ dịch)</span>
+              <span className="font-bold text-sky-300">Khung sáng bóng thoại gốc (chế độ Thẻ 2 lề)</span>
               <svg width="76" height="32" className="overflow-visible">
                 <ellipse
                   cx="38"
@@ -298,9 +341,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   fill={hexToRgba(settings.highlightFillColor, settings.highlightFillOpacity)}
                   stroke={settings.highlightBorderColor}
                   strokeWidth={settings.highlightBorderWidth}
-                  style={{
-                    filter: `drop-shadow(0 0 5px ${hexToRgba(settings.highlightBorderColor, 0.7)})`,
-                  }}
+                  style={{ filter: `drop-shadow(0 0 5px ${hexToRgba(settings.highlightBorderColor, 0.7)})` }}
                 />
               </svg>
             </div>
@@ -315,18 +356,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-zinc-400 mb-1">
-                  Độ dày ({settings.highlightBorderWidth}px)
-                </label>
+                <label className="block text-[11px] text-zinc-400 mb-1">Độ dày ({settings.highlightBorderWidth}px)</label>
                 <input
                   type="range"
                   min={1}
                   max={8}
                   step={0.5}
                   value={settings.highlightBorderWidth}
-                  onChange={(e) =>
-                    onChange({ ...settings, highlightBorderWidth: Number(e.target.value) })
-                  }
+                  onChange={(e) => onChange({ ...settings, highlightBorderWidth: Number(e.target.value) })}
                   className="w-full accent-sky-500 mt-1.5"
                 />
               </div>
@@ -348,9 +385,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   min={0}
                   max={60}
                   value={Math.round(settings.highlightFillOpacity * 100)}
-                  onChange={(e) =>
-                    onChange({ ...settings, highlightFillOpacity: Number(e.target.value) / 100 })
-                  }
+                  onChange={(e) => onChange({ ...settings, highlightFillOpacity: Number(e.target.value) / 100 })}
                   className="w-full accent-sky-500 mt-1.5"
                 />
               </div>
@@ -374,10 +409,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  <span
-                    className="w-3.5 h-3.5 rounded-full border border-white/25"
-                    style={{ backgroundColor: t.swatch }}
-                  />
+                  <span className="w-3.5 h-3.5 rounded-full border border-white/25" style={{ backgroundColor: t.swatch }} />
                   {t.label}
                 </button>
               ))}
@@ -385,9 +417,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="color"
                   value={settings.customBgColor}
-                  onChange={(e) =>
-                    onChange({ ...settings, readerThemeId: 'custom', customBgColor: e.target.value })
-                  }
+                  onChange={(e) => onChange({ ...settings, readerThemeId: 'custom', customBgColor: e.target.value })}
                   className="w-4 h-4 rounded bg-transparent cursor-pointer"
                 />
                 Màu tự chọn
@@ -397,9 +427,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div>
-              <label className="block font-semibold text-zinc-300 mb-1">
-                Cỡ chữ thẻ ({settings.cardFontSize}px)
-              </label>
+              <label className="block font-semibold text-zinc-300 mb-1">Cỡ chữ thẻ ({settings.cardFontSize}px)</label>
               <input
                 type="range"
                 min={11}
@@ -418,9 +446,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 min={55}
                 max={100}
                 value={Math.round(settings.cardOpacity * 100)}
-                onChange={(e) =>
-                  onChange({ ...settings, cardOpacity: Number(e.target.value) / 100 })
-                }
+                onChange={(e) => onChange({ ...settings, cardOpacity: Number(e.target.value) / 100 })}
                 className="w-full accent-sky-500"
               />
             </div>
@@ -446,9 +472,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               Tự động dịch ngầm trang kế tiếp
             </label>
             <div>
-              <label className="block font-semibold text-zinc-300 mb-1 mt-2">
-                Đường dẫn thư mục lưu mặc định
-              </label>
+              <label className="block font-semibold text-zinc-300 mb-1 mt-2">Đường dẫn thư mục lưu mặc định</label>
               <input
                 type="text"
                 value={settings.defaultExportRoot}
