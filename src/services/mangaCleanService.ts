@@ -1,6 +1,5 @@
 import { AppSettings, TextBlock } from '../types/manga';
 import { getAllApiKeys, maskApiKey } from './geminiService';
-import { fitShapedDialogue } from '../utils/lettering';
 
 const SAFETY_OFF = [
   { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'OFF' },
@@ -16,7 +15,31 @@ const SAFETY_BLOCK_NONE = [
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
 ];
 
-function loadImage(src: string): Promise<HTMLImageElement> {
+export interface DetectedBubbleRegion {
+  blockId: string;
+  labelIndex: number;
+  selected: boolean;
+  isDark: boolean;
+  bgColor: [number, number, number];
+  /** Vùng lấy mẫu trên tọa độ pixel ảnh gốc */
+  fx: number;
+  fy: number;
+  fw: number;
+  fh: number;
+  cols: number;
+  rows: number;
+  /** Mask gốc toàn bộ ruột bóng thoại (chưa co né viền) */
+  rawMask: Uint8Array | null;
+  /** Vùng dự phòng khi bóng thoại bị cắt hở ở mép trang */
+  fallbackRect?: { x: number; y: number; w: number; h: number; isRect: boolean };
+  center?: { xNorm: number; yNorm: number; wNorm: number; hNorm: number };
+}
+
+export type CustomRedrawSelection =
+  | { mode: 'rect'; rect: { x: number; y: number; w: number; h: number } }
+  | { mode: 'lasso'; points: Array<{ x: number; y: number }> };
+
+export function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -26,22 +49,49 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function rgbToHex(r: number, g: number, b: number): string {
-  return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+export function rgbToHex(r: number, g: number, b: number): string {
+  return `#${[r, g, b]
+    .map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0'))
+    .join('')}`;
 }
 
 /**
- * Thuật toán dò tìm ruột bóng thoại hữu cơ (từ imaging.js của Afang tool):
- * Nhận diện chính xác phần lòng trong bóng thoại (trắng >= 195 hoặc đen <= 58)
- * và lấp sạch các lỗ chữ bên trong mà TUYỆT ĐỐI KHÔNG chạm vào đường viền đen vẽ tay của bóng thoại!
+ * Co (erode) mask vào bên trong theo bán kính để NÉ VIỀN ĐEN BÓNG THOẠI an toàn
  */
-function detectBalloonInterior(
+export function erodeMask(mask: Uint8Array, cols: number, rows: number, radius: number): Uint8Array {
+  if (radius <= 0) return mask;
+  let cur = mask;
+  const steps = Math.max(1, Math.min(12, Math.round(radius)));
+  for (let s = 0; s < steps; s++) {
+    const next = new Uint8Array(cols * rows);
+    for (let y = 1; y < rows - 1; y++) {
+      for (let x = 1; x < cols - 1; x++) {
+        const i = y * cols + x;
+        if (cur[i] && cur[i - 1] && cur[i + 1] && cur[i - cols] && cur[i + cols]) {
+          next[i] = 1;
+        }
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * Dò tìm ruột bóng thoại hữu cơ (từ Afang tool)
+ */
+function detectBalloonInteriorRaw(
   rgba: Uint8ClampedArray,
   cols: number,
   rows: number,
   anchorX: number,
   anchorY: number
-): { mask: Uint8Array; isDark: boolean; bgColor: [number, number, number]; center: { cx: number; cy: number; w: number; h: number } } | null {
+): {
+  rawMask: Uint8Array;
+  isDark: boolean;
+  bgColor: [number, number, number];
+  center: { cx: number; cy: number; w: number; h: number };
+} | null {
   const n = cols * rows;
   const light = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
@@ -82,7 +132,7 @@ function detectBalloonInterior(
     if (seen[start] || (light[start] > 58 && light[start] < 195)) continue;
     const isWhite = light[start] >= 195;
     const size = flood(start, (i) => (isWhite ? light[i] >= 195 : light[i] <= 58), seen);
-    if (size < Math.max(16, n * 0.04)) continue;
+    if (size < Math.max(16, n * 0.035)) continue;
 
     let left = cols, right = 0, top = rows, bottom = 0, inside = Infinity;
     for (let j = 0; j < size; j++) {
@@ -97,12 +147,11 @@ function detectBalloonInterior(
       if (d < inside) inside = d;
     }
 
-    // Bóng thoại phải khép kín trong khung đệm và ôm chứa tâm câu thoại
     if (
       left === 0 || top === 0 || right === cols - 1 || bottom === rows - 1 ||
       anchorX < left || anchorX > right + 1 || anchorY < top || anchorY > bottom + 1 ||
-      size < 0.3 * (right - left + 1) * (bottom - top + 1) ||
-      inside > (Math.min(cols, rows) * 0.22) ** 2
+      size < 0.28 * (right - left + 1) * (bottom - top + 1) ||
+      inside > (Math.min(cols, rows) * 0.24) ** 2
     ) {
       continue;
     }
@@ -118,10 +167,10 @@ function detectBalloonInterior(
 
   if (!bestMask) return null;
 
-  // Lấp toàn bộ các lỗ chữ kín bên trong bóng thoại (đảo ngược vùng bên ngoài)
   const exterior = new Uint8Array(n);
   flood(0, (i) => !bestMask![i], exterior);
   const filled = new Uint8Array(n);
+
   let sumR = 0, sumG = 0, sumB = 0, bgCount = 0;
   let sumX = 0, sumY = 0, totalCount = 0;
   let minX = cols, maxX = 0, minY = rows, maxY = 0;
@@ -138,8 +187,6 @@ function detectBalloonInterior(
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
-
-      // Lấy màu nền chính xác từ các pixel nền (không tính nét chữ)
       if (bestMask[i]) {
         const k = i * 4;
         sumR += rgba[k];
@@ -152,17 +199,6 @@ function detectBalloonInterior(
 
   if (totalCount < 10) return null;
 
-  // Co nhẹ 1px vào trong (erode) để bảo vệ tuyệt đối viền đen của bóng thoại không bị dính răng cưa!
-  const safeMask = new Uint8Array(n);
-  for (let y = 1; y < rows - 1; y++) {
-    for (let x = 1; x < cols - 1; x++) {
-      const i = y * cols + x;
-      if (filled[i] && filled[i - 1] && filled[i + 1] && filled[i - cols] && filled[i + cols]) {
-        safeMask[i] = 1;
-      }
-    }
-  }
-
   const bgColor: [number, number, number] =
     bgCount > 0
       ? [Math.round(sumR / bgCount), Math.round(sumG / bgCount), Math.round(sumB / bgCount)]
@@ -171,7 +207,7 @@ function detectBalloonInterior(
         : [255, 255, 255];
 
   return {
-    mask: safeMask,
+    rawMask: filled,
     isDark: bestIsDark,
     bgColor,
     center: {
@@ -183,9 +219,6 @@ function detectBalloonInterior(
   };
 }
 
-/**
- * Kiểm tra nền đơn sắc (cảm hứng từ solid-fill.js) trên viền ô thoại khi bóng thoại bị hở viền
- */
 function sampleSolidRimBackground(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -225,122 +258,205 @@ function sampleSolidRimBackground(
   const avgR = best.r / best.count;
   const avgG = best.g / best.count;
   const avgB = best.b / best.count;
-
   const matching = rimPixels.filter(
     ([r, g, b]) => Math.abs(r - avgR) <= 18 && Math.abs(g - avgG) <= 18 && Math.abs(b - avgB) <= 18
   ).length;
-
-  const ratio = matching / rimPixels.length;
   const luma = avgR * 0.299 + avgG * 0.587 + avgB * 0.114;
+
   return {
-    isSolid: ratio >= 0.72,
+    isSolid: matching / rimPixels.length >= 0.7,
     color: [Math.round(avgR), Math.round(avgG), Math.round(avgB)],
     isDark: luma < 110,
   };
 }
 
 /**
- * Thử xóa thoại nền đơn sắc (giữ nguyên 100% viền bóng thoại).
- * Trả về true nếu xóa sạch được mà không cần tốn AI Redraw!
+ * BƯỚC XÁC ĐỊNH Ô THOẠI (KHÔNG XÓA NGAY):
+ * Trả về danh sách các vùng ô thoại đã nhận diện được (né viền) để hiển thị xem trước cho người dùng duyệt!
  */
-function tryCleanSolidBubble(
-  ctx: CanvasRenderingContext2D,
-  block: TextBlock,
-  imgW: number,
-  imgH: number
-): { cleaned: boolean; isDark: boolean; center?: { xNorm: number; yNorm: number; wNorm: number; hNorm: number } } {
-  const [ymin, xmin, ymax, xmax] = block.box;
-  const bx = (xmin / 1000) * imgW;
-  const by = (ymin / 1000) * imgH;
-  const bw = Math.max(16, ((xmax - xmin) / 1000) * imgW);
-  const bh = Math.max(16, ((ymax - ymin) / 1000) * imgH);
+export async function detectBubbleRegionsForPreview(
+  baseDataUrl: string,
+  blocks: TextBlock[]
+): Promise<DetectedBubbleRegion[]> {
+  const img = await loadImage(baseDataUrl);
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(img, 0, 0);
 
-  // Nếu OCR đã gắn nhãn rõ ràng là chữ viết trên nền tranh ('bg') -> để Gemini AI Redraw xử lý!
-  if (block.shape === 'bg' || block.isBackgroundText) {
-    return { cleaned: false, isDark: false };
-  }
+  const imgW = canvas.width;
+  const imgH = canvas.height;
+  const results: DetectedBubbleRegion[] = [];
 
-  // Bước 1: Dò lòng bóng thoại hữu cơ bằng balloonInterior (chính xác từng đường cong viền!)
-  const pad = Math.round(Math.max(bw, bh) * 0.45);
-  const fx = Math.max(0, Math.floor(bx - pad));
-  const fy = Math.max(0, Math.floor(by - pad));
-  const fw = Math.min(imgW - fx, Math.ceil(bw + pad * 2));
-  const fh = Math.min(imgH - fy, Math.ceil(bh + pad * 2));
+  blocks.forEach((b, idx) => {
+    // Bỏ qua chữ nằm trên nền tranh ('bg') vì vùng đó nên dùng công cụ Redraw vẽ tay/chữ nhật
+    if (b.shape === 'bg') return;
 
-  const sampleScale = Math.min(1, 220 / Math.max(fw, fh));
-  const cols = Math.max(12, Math.round(fw * sampleScale));
-  const rows = Math.max(12, Math.round(fh * sampleScale));
+    const [ymin, xmin, ymax, xmax] = b.box;
+    const bx = (xmin / 1000) * imgW;
+    const by = (ymin / 1000) * imgH;
+    const bw = Math.max(16, ((xmax - xmin) / 1000) * imgW);
+    const bh = Math.max(16, ((ymax - ymin) / 1000) * imgH);
 
-  const tmp = document.createElement('canvas');
-  tmp.width = cols;
-  tmp.height = rows;
-  const tctx = tmp.getContext('2d')!;
-  tctx.drawImage(ctx.canvas, fx, fy, fw, fh, 0, 0, cols, rows);
-  const sampleData = tctx.getImageData(0, 0, cols, rows).data;
+    const pad = Math.round(Math.max(bw, bh) * 0.45);
+    const fx = Math.max(0, Math.floor(bx - pad));
+    const fy = Math.max(0, Math.floor(by - pad));
+    const fw = Math.min(imgW - fx, Math.ceil(bw + pad * 2));
+    const fh = Math.min(imgH - fy, Math.ceil(bh + pad * 2));
 
-  const anchorX = ((bx + bw / 2 - fx) / fw) * cols;
-  const anchorY = ((by + bh / 2 - fy) / fh) * rows;
+    const sampleScale = Math.min(1, 220 / Math.max(fw, fh));
+    const cols = Math.max(12, Math.round(fw * sampleScale));
+    const rows = Math.max(12, Math.round(fh * sampleScale));
 
-  const interior = detectBalloonInterior(sampleData, cols, rows, anchorX, anchorY);
-  if (interior) {
-    // Vẽ đúng hình dạng ruột bóng thoại bằng màu nền thật -> KHÔNG CHẠM VIỀN ĐEN!
-    const maskCanvas = document.createElement('canvas');
-    maskCanvas.width = cols;
-    maskCanvas.height = rows;
-    const mctx = maskCanvas.getContext('2d')!;
-    const outImg = mctx.createImageData(cols, rows);
-    const [r, g, b] = interior.bgColor;
-    for (let i = 0; i < interior.mask.length; i++) {
-      if (interior.mask[i]) {
-        const k = i * 4;
-        outImg.data[k] = r;
-        outImg.data[k + 1] = g;
-        outImg.data[k + 2] = b;
-        outImg.data[k + 3] = 255;
-      }
+    const tmp = document.createElement('canvas');
+    tmp.width = cols;
+    tmp.height = rows;
+    const tctx = tmp.getContext('2d')!;
+    tctx.drawImage(canvas, fx, fy, fw, fh, 0, 0, cols, rows);
+    const sampleData = tctx.getImageData(0, 0, cols, rows).data;
+
+    const anchorX = ((bx + bw / 2 - fx) / fw) * cols;
+    const anchorY = ((by + bh / 2 - fy) / fh) * rows;
+
+    const interior = detectBalloonInteriorRaw(sampleData, cols, rows, anchorX, anchorY);
+    if (interior) {
+      results.push({
+        blockId: b.id,
+        labelIndex: idx + 1,
+        selected: true,
+        isDark: interior.isDark,
+        bgColor: interior.bgColor,
+        fx,
+        fy,
+        fw,
+        fh,
+        cols,
+        rows,
+        rawMask: interior.rawMask,
+        center: {
+          xNorm: ((fx + (interior.center.cx / cols) * fw) / imgW) * 1000,
+          yNorm: ((fy + (interior.center.cy / rows) * fh) / imgH) * 1000,
+          wNorm: (((interior.center.w / cols) * fw) / imgW) * 1000,
+          hNorm: (((interior.center.h / rows) * fh) / imgH) * 1000,
+        },
+      });
+      return;
     }
-    mctx.putImageData(outImg, 0, 0);
 
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(maskCanvas, 0, 0, cols, rows, fx, fy, fw, fh);
-    ctx.restore();
-
-    return {
-      cleaned: true,
-      isDark: interior.isDark,
-      center: {
-        xNorm: ((fx + (interior.center.cx / cols) * fw) / imgW) * 1000,
-        yNorm: ((fy + (interior.center.cy / rows) * fh) / imgH) * 1000,
-        wNorm: (((interior.center.w / cols) * fw) / imgW) * 1000,
-        hNorm: (((interior.center.h / rows) * fh) / imgH) * 1000,
-      },
-    };
-  }
-
-  // Bước 2: Dự phòng nếu bóng thoại bị cắt hở ở mép trang nhưng nền bên trong vẫn đồng nhất 1 màu
-  const rim = sampleSolidRimBackground(ctx, bx, by, bw, bh, imgW, imgH);
-  if (rim.isSolid) {
-    ctx.save();
-    ctx.fillStyle = rgbToHex(rim.color[0], rim.color[1], rim.color[2]);
-    ctx.beginPath();
-    if (block.shape === 'rect') {
-      ctx.roundRect(bx + 2, by + 2, Math.max(4, bw - 4), Math.max(4, bh - 4), 4);
-    } else {
-      ctx.ellipse(bx + bw / 2, by + bh / 2, Math.max(4, bw * 0.46), Math.max(4, bh * 0.46), 0, 0, Math.PI * 2);
+    const rim = sampleSolidRimBackground(ctx, bx, by, bw, bh, imgW, imgH);
+    if (rim.isSolid) {
+      results.push({
+        blockId: b.id,
+        labelIndex: idx + 1,
+        selected: true,
+        isDark: rim.isDark,
+        bgColor: rim.color,
+        fx: Math.floor(bx),
+        fy: Math.floor(by),
+        fw: Math.ceil(bw),
+        fh: Math.ceil(bh),
+        cols: 1,
+        rows: 1,
+        rawMask: null,
+        fallbackRect: { x: bx, y: by, w: bw, h: bh, isRect: b.shape === 'rect' },
+      });
     }
-    ctx.fill();
-    ctx.restore();
-    return { cleaned: true, isDark: rim.isDark };
-  }
+  });
 
-  return { cleaned: false, isDark: false };
+  return results;
 }
 
 /**
- * Gọi Gemini Image Editing API (Nano Banana 3 / 2.1 / 3.1 Flash Image) để Redraw vùng chữ trên nền tranh
- * Dùng chung cơ chế Đa API Key Auto-Failover!
+ * BƯỚC XÓA THOẠI SAU KHI NGƯỜI DÙNG DUYỆT:
+ * Chỉ xóa đúng những ô thoại đang được tick chọn, co vào trong đúng insetPx để né sạch viền bóng thoại!
  */
+export async function applyApprovedBubbleClean(
+  baseDataUrl: string,
+  regions: DetectedBubbleRegion[],
+  insetPx: number
+): Promise<string> {
+  const img = await loadImage(baseDataUrl);
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(img, 0, 0);
+
+  for (const r of regions) {
+    if (!r.selected) continue;
+    const [cr, cg, cb] = r.bgColor;
+
+    if (r.rawMask) {
+      const sampleScale = r.cols / Math.max(1, r.fw);
+      const erodeSteps = Math.max(1, Math.round(insetPx * sampleScale));
+      const safeMask = erodeMask(r.rawMask, r.cols, r.rows, erodeSteps);
+
+      const mc = document.createElement('canvas');
+      mc.width = r.cols;
+      mc.height = r.rows;
+      const mctx = mc.getContext('2d')!;
+      const out = mctx.createImageData(r.cols, r.rows);
+      for (let i = 0; i < safeMask.length; i++) {
+        if (safeMask[i]) {
+          const k = i * 4;
+          out.data[k] = cr;
+          out.data[k + 1] = cg;
+          out.data[k + 2] = cb;
+          out.data[k + 3] = 255;
+        }
+      }
+      mctx.putImageData(out, 0, 0);
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(mc, 0, 0, r.cols, r.rows, r.fx, r.fy, r.fw, r.fh);
+      ctx.restore();
+    } else if (r.fallbackRect) {
+      const fb = r.fallbackRect;
+      const pad = Math.max(2, insetPx);
+      ctx.save();
+      ctx.fillStyle = rgbToHex(cr, cg, cb);
+      ctx.beginPath();
+      if (fb.isRect) {
+        ctx.roundRect(fb.x + pad, fb.y + pad, Math.max(4, fb.w - pad * 2), Math.max(4, fb.h - pad * 2), 4);
+      } else {
+        ctx.ellipse(
+          fb.x + fb.w / 2,
+          fb.y + fb.h / 2,
+          Math.max(4, fb.w / 2 - pad),
+          Math.max(4, fb.h / 2 - pad),
+          0,
+          0,
+          Math.PI * 2
+        );
+      }
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+/** Hút mã màu #RRGGBB tại 1 tọa độ pixel trên ảnh (cho công cụ Tẩy thủ công) */
+export async function samplePixelHexFromImage(
+  imageDataUrl: string,
+  natX: number,
+  natY: number
+): Promise<string> {
+  const img = await loadImage(imageDataUrl);
+  const c = document.createElement('canvas');
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
+  const ctx = c.getContext('2d')!;
+  ctx.drawImage(img, 0, 0);
+  const px = Math.max(0, Math.min(c.width - 1, Math.round(natX)));
+  const py = Math.max(0, Math.min(c.height - 1, Math.round(natY)));
+  const d = ctx.getImageData(px, py, 1, 1).data;
+  return rgbToHex(d[0], d[1], d[2]);
+}
+
+/** Gọi Gemini Image Editing API (Nano Banana 3 / 2.1 / 3.1 Flash Image) với Đa API Key Auto-Failover */
 async function callGeminiImageRedraw(
   cropBase64: string,
   maskBase64: string,
@@ -355,7 +471,7 @@ async function callGeminiImageRedraw(
   const startIdx = ((settings.activeApiKeyIndex || 0) % keys.length + keys.length) % keys.length;
 
   const prompt =
-    'Remove ALL text, Japanese/Chinese/Korean/English lettering, furigana, and sound effects inside the masked/target text area of this manga panel. Seamlessly redraw and reconstruct the original manga artwork, screentones, hair, clothing, background lines, and shading behind the removed text so it looks 100% hand-drawn by the original manga artist. Do NOT alter anything outside the text area. Do NOT add any new text.';
+    'Remove ALL text, Japanese/Chinese/Korean/English lettering, furigana, and sound effects inside the masked area of this manga image. Seamlessly redraw and reconstruct the original manga artwork, screentones, lines, hair, clothing, and background behind the removed text so it looks 100% hand-drawn by the original manga artist. Preserve everything outside the mask untouched. Do NOT add any new text.';
 
   const errors: string[] = [];
 
@@ -400,7 +516,6 @@ async function callGeminiImageRedraw(
       body: JSON.stringify(makeBody(isNano3, true)),
     });
 
-    // Fallback nếu model không hỗ trợ hard binary mask hoặc OFF safety
     if (res.status === 400) {
       const t = await res.text();
       if (/API_KEY_INVALID/i.test(t)) {
@@ -444,44 +559,55 @@ async function callGeminiImageRedraw(
 }
 
 /**
- * Cắt vùng đệm (Padded Context Crop) quanh các khối thoại nền -> Gọi Gemini Redraw -> Ghép ngược bằng Mặt nạ mờ viền!
- * Đảm bảo 99% trang truyện giữ nguyên độ nét gốc 100%, chỉ phần chữ trên nền được vẽ lại!
+ * REDRAW VÙNG TỰ CHỌN BẰNG CHUỘT (Hình chữ nhật hoặc Khoanh vùng tự do Lasso):
+ * Cắt vùng đệm ngữ cảnh -> gửi Gemini Image Redraw API -> ghép ngược chỉ đúng vùng chọn (mờ viền 3.5px)!
  */
-async function redrawBlocksWithFeatheredMask(
-  pageCanvas: HTMLCanvasElement,
-  blocks: TextBlock[],
+export async function redrawCustomRegion(
+  baseDataUrl: string,
+  selection: CustomRedrawSelection,
   settings: AppSettings,
   onKeySwitched?: (newIdx: number, total: number, masked: string) => void
-): Promise<void> {
-  if (blocks.length === 0) return;
-  const imgW = pageCanvas.width;
-  const imgH = pageCanvas.height;
+): Promise<string> {
+  const img = await loadImage(baseDataUrl);
+  const imgW = img.naturalWidth;
+  const imgH = img.naturalHeight;
+
+  const pageCanvas = document.createElement('canvas');
+  pageCanvas.width = imgW;
+  pageCanvas.height = imgH;
   const ctx = pageCanvas.getContext('2d')!;
+  ctx.drawImage(img, 0, 0);
 
-  // Tính hộp bao gom toàn bộ các vùng chữ nền cần redraw
   let minX = imgW, minY = imgH, maxX = 0, maxY = 0;
-  const rects = blocks.map((b) => {
-    const [ymin, xmin, ymax, xmax] = b.box;
-    const x = Math.max(0, Math.floor((xmin / 1000) * imgW) - 4);
-    const y = Math.max(0, Math.floor((ymin / 1000) * imgH) - 4);
-    const w = Math.min(imgW - x, Math.ceil(((xmax - xmin) / 1000) * imgW) + 8);
-    const h = Math.min(imgH - y, Math.ceil(((ymax - ymin) / 1000) * imgH) + 8);
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x + w > maxX) maxX = x + w;
-    if (y + h > maxY) maxY = y + h;
-    return { x, y, w, h };
-  });
+  if (selection.mode === 'rect') {
+    minX = Math.max(0, Math.floor(selection.rect.x));
+    minY = Math.max(0, Math.floor(selection.rect.y));
+    maxX = Math.min(imgW, Math.ceil(selection.rect.x + selection.rect.w));
+    maxY = Math.min(imgH, Math.ceil(selection.rect.y + selection.rect.h));
+  } else {
+    for (const pt of selection.points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    minX = Math.max(0, Math.floor(minX));
+    minY = Math.max(0, Math.floor(minY));
+    maxX = Math.min(imgW, Math.ceil(maxX));
+    maxY = Math.min(imgH, Math.ceil(maxY));
+  }
 
-  // Thêm vùng đệm ngữ cảnh (giống Afang tool) để AI nhìn thấy nét vẽ xung quanh
-  const span = Math.max(maxX - minX, maxY - minY);
-  const pad = Math.min(220, Math.max(48, Math.round(span * 0.28)));
+  const selW = maxX - minX;
+  const selH = maxY - minY;
+  if (selW < 8 || selH < 8) throw new Error('Vùng chọn quá nhỏ để Redraw.');
+
+  // Thêm khung đệm ngữ cảnh xung quanh để AI nhìn thấy nét vẽ & screentone lân cận
+  const pad = Math.min(220, Math.max(56, Math.round(Math.max(selW, selH) * 0.35)));
   const cx = Math.max(0, minX - pad);
   const cy = Math.max(0, minY - pad);
-  const cw = Math.min(imgW - cx, maxX - minX + pad * 2);
-  const ch = Math.min(imgH - cy, maxY - minY + pad * 2);
+  const cw = Math.min(imgW - cx, selW + pad * 2);
+  const ch = Math.min(imgH - cy, selH + pad * 2);
 
-  // Giới hạn kích thước gửi lên API tối đa 1024px để cực nhanh
   const scale = Math.max(cw, ch) > 1024 ? 1024 / Math.max(cw, ch) : 1;
   const sendW = Math.max(32, Math.round(cw * scale));
   const sendH = Math.max(32, Math.round(ch * scale));
@@ -492,7 +618,22 @@ async function redrawBlocksWithFeatheredMask(
   cropCanvas.getContext('2d')!.drawImage(pageCanvas, cx, cy, cw, ch, 0, 0, sendW, sendH);
   const cropBase64 = cropCanvas.toDataURL('image/png').split(',')[1] || '';
 
-  // Tạo ảnh Binary Mask (nền đen, vùng chữ cần xóa & vẽ lại tô trắng)
+  const traceSelectionPath = (targetCtx: CanvasRenderingContext2D, s: number) => {
+    targetCtx.beginPath();
+    if (selection.mode === 'rect') {
+      targetCtx.roundRect((minX - cx) * s, (minY - cy) * s, selW * s, selH * s, 6);
+    } else {
+      selection.points.forEach((pt, idx) => {
+        const px = (pt.x - cx) * s;
+        const py = (pt.y - cy) * s;
+        if (idx === 0) targetCtx.moveTo(px, py);
+        else targetCtx.lineTo(px, py);
+      });
+      targetCtx.closePath();
+    }
+  };
+
+  // Tạo Binary Mask đúng hình chữ nhật hoặc đúng đường khoanh tự do
   const maskSendCanvas = document.createElement('canvas');
   maskSendCanvas.width = sendW;
   maskSendCanvas.height = sendH;
@@ -500,134 +641,32 @@ async function redrawBlocksWithFeatheredMask(
   mctx.fillStyle = '#000000';
   mctx.fillRect(0, 0, sendW, sendH);
   mctx.fillStyle = '#ffffff';
-  for (const r of rects) {
-    mctx.beginPath();
-    mctx.roundRect((r.x - cx) * scale, (r.y - cy) * scale, r.w * scale, r.h * scale, 6);
-    mctx.fill();
-  }
+  traceSelectionPath(mctx, scale);
+  mctx.fill();
   const maskBase64 = maskSendCanvas.toDataURL('image/png').split(',')[1] || '';
 
   const redrawnDataUrl = await callGeminiImageRedraw(cropBase64, maskBase64, settings, onKeySwitched);
   const redrawnImg = await loadImage(redrawnDataUrl);
 
-  // Ghép ngược CHỈ VÙNG MẶT NẠ MỜ VIỀN lên trang gốc -> phần còn lại của trang truyện sắc nét 100%!
+  // Ghép ngược CHỈ ĐÚNG VÙNG VỪA CHỌN (làm mềm viền 3.5px) lên ảnh gốc -> phần ngoài không đổi 1 pixel!
   const patchCanvas = document.createElement('canvas');
   patchCanvas.width = cw;
   patchCanvas.height = ch;
   const pctx = patchCanvas.getContext('2d')!;
   pctx.drawImage(redrawnImg, 0, 0, cw, ch);
 
-  // Tạo mặt nạ alpha làm mềm viền 4px
   const alphaMask = document.createElement('canvas');
   alphaMask.width = cw;
   alphaMask.height = ch;
   const actx = alphaMask.getContext('2d')!;
   actx.filter = 'blur(3.5px)';
   actx.fillStyle = '#ffffff';
-  for (const r of rects) {
-    actx.beginPath();
-    actx.roundRect(r.x - cx, r.y - cy, r.w, r.h, 8);
-    actx.fill();
-  }
+  traceSelectionPath(actx, 1);
+  actx.fill();
 
   pctx.globalCompositeOperation = 'destination-in';
   pctx.drawImage(alphaMask, 0, 0);
 
   ctx.drawImage(patchCanvas, cx, cy);
-}
-
-/**
- * Quy trình hoàn chỉnh cho 1 trang:
- * 1. Xóa thoại trong ô nền đơn sắc không chạm viền bóng thoại (0ms, 0 API)
- * 2. Gọi Gemini Redraw vẽ lại các vùng chữ nằm trên nền tranh (ghép mặt nạ mờ viền)
- * 3. Tự tính tâm quang học + cỡ chữ dàn hình bầu dục/thoi/khối cho từng câu dịch!
- */
-export async function cleanAndPrepareTypesetPage(
-  originalDataUrl: string,
-  blocks: TextBlock[],
-  settings: AppSettings,
-  onProgress?: (msg: string) => void,
-  onKeySwitched?: (newIdx: number, total: number, masked: string) => void
-): Promise<{ cleanedDataUrl: string; updatedBlocks: TextBlock[]; solidCount: number; redrawCount: number; warning?: string }> {
-  const img = await loadImage(originalDataUrl);
-  const canvas = document.createElement('canvas');
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-  ctx.drawImage(img, 0, 0);
-
-  const imgW = canvas.width;
-  const imgH = canvas.height;
-  const bgBlocksToRedraw: TextBlock[] = [];
-  let solidCount = 0;
-
-  onProgress?.('Đang dò bóng thoại & xóa thoại nền đơn sắc (giữ nguyên viền)...');
-
-  const preparedBlocks: TextBlock[] = blocks.map((b) => {
-    const res = tryCleanSolidBubble(ctx, b, imgW, imgH);
-    const defaultFont = b.fontFamily || settings.defaultTypesetFont || 'Patrick Hand';
-    const isBg = !res.cleaned;
-    if (isBg) bgBlocksToRedraw.push(b);
-    else solidCount++;
-
-    const [ymin, xmin, ymax, xmax] = b.box;
-    const boxW = res.center ? (res.center.wNorm / 1000) * imgW : ((xmax - xmin) / 1000) * imgW;
-    const boxH = res.center ? (res.center.hNorm / 1000) * imgH : ((ymax - ymin) / 1000) * imgH;
-    const shape = b.textShape || (b.shape === 'rect' ? 'block' : 'ellipse');
-    const fitted = fitShapedDialogue(b.translatedText, boxW, boxH, shape, defaultFont, isBg ? 'bold' : 'normal', b.lineHeight || 1.18);
-
-    return {
-      ...b,
-      isBackgroundText: isBg,
-      typesetCenter: res.center || b.typesetCenter,
-      textShape: shape,
-      fontFamily: defaultFont,
-      fontSize: b.fontSize || fitted.fontSize,
-      textColor: b.textColor || (res.isDark ? '#ffffff' : '#111111'),
-      strokeColor: b.strokeColor || (isBg ? '#ffffff' : 'transparent'),
-      strokeWidth: b.strokeWidth ?? (isBg ? 3.5 : 0),
-      fontWeight: b.fontWeight || (isBg ? 'bold' : 'normal'),
-      fontStyle: b.fontStyle || 'normal',
-      lineHeight: b.lineHeight || 1.18,
-    };
-  });
-
-  let warning: string | undefined;
-  let redrawCount = 0;
-
-  if (bgBlocksToRedraw.length > 0) {
-    onProgress?.(`Đang dùng Gemini Redraw (${settings.redrawModel}) xóa & vẽ lại ${bgBlocksToRedraw.length} thoại trên nền tranh...`);
-    try {
-      await redrawBlocksWithFeatheredMask(canvas, bgBlocksToRedraw, settings, onKeySwitched);
-      redrawCount = bgBlocksToRedraw.length;
-    } catch (err) {
-      warning = err instanceof Error ? err.message : String(err);
-    }
-  }
-
-  return {
-    cleanedDataUrl: canvas.toDataURL('image/png'),
-    updatedBlocks: preparedBlocks,
-    solidCount,
-    redrawCount,
-    warning,
-  };
-}
-
-/** Chạy AI Redraw lại riêng lẻ cho 1 ô thoại bất kỳ theo yêu cầu người dùng */
-export async function redrawSingleBlock(
-  currentBaseDataUrl: string,
-  block: TextBlock,
-  settings: AppSettings,
-  onKeySwitched?: (newIdx: number, total: number, masked: string) => void
-): Promise<string> {
-  const img = await loadImage(currentBaseDataUrl);
-  const canvas = document.createElement('canvas');
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
-  const ctx = canvas.getContext('2d')!;
-  ctx.drawImage(img, 0, 0);
-
-  await redrawBlocksWithFeatheredMask(canvas, [block], settings, onKeySwitched);
-  return canvas.toDataURL('image/png');
+  return pageCanvas.toDataURL('image/png');
 }
