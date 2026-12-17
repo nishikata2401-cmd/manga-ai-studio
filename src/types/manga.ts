@@ -8,19 +8,19 @@ export type DialogueShape = 'auto' | 'ellipse' | 'diamond' | 'block';
 
 export interface TextBlock {
   id: string;
-  /** Tọa độ chuẩn hóa [ymin, xmin, ymax, xmax] thang 0..1000 */
   box: [number, number, number, number];
   shape?: BubbleShape;
   originalText: string;
   reading: string;
   translatedText: string;
   notes: string;
-  /** Độ lệch vị trí thẻ ở chế độ Callout 2 lề */
   customOffset?: { dx: number; dy: number };
-  /** Các thuộc tính riêng cho chế độ Typeset (điền chữ trực tiếp lên tranh đã xóa/redraw) */
   isBackgroundText?: boolean;
   typesetCenter?: { xNorm: number; yNorm: number; wNorm: number; hNorm: number };
   typesetOffset?: { dx: number; dy: number };
+  /** Kích thước khung thoại do người dùng kéo thả (tính theo pixel ảnh gốc) */
+  typesetSize?: { w: number; h?: number };
+  textAlign?: 'left' | 'center' | 'right';
   textShape?: DialogueShape;
   fontFamily?: string;
   fontSize?: number;
@@ -41,7 +41,6 @@ export interface MangaPage {
   height: number;
   getOriginalDataUrl: () => Promise<string>;
   getThumbnailDataUrl: () => Promise<string>;
-  /** Ảnh sau khi xóa thoại nền đơn sắc + Gemini AI Redraw chữ trên nền tranh */
   cleanedDataUrl?: string;
   blocks: TextBlock[];
   status: 'idle' | 'processing' | 'done' | 'error';
@@ -92,7 +91,6 @@ export interface AppSettings {
   geminiApiKeys: string[];
   activeApiKeyIndex: number;
   geminiModel: string;
-  /** Model Gemini tạo/chỉnh sửa ảnh dùng cho AI Redraw nền tranh */
   redrawModel: string;
   defaultTypesetFont: string;
   genre: MangaGenreId;
