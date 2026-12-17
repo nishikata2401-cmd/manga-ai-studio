@@ -2,17 +2,34 @@ import { MangaGenreId } from '../data/mangaGenres';
 
 export type ViewMode = 'vi' | 'bilingual' | 'hover';
 export type ReadingLayout = 'scroll' | 'single';
+export type AppWorkspaceMode = 'callout' | 'typeset';
 export type BubbleShape = 'oval' | 'cloud' | 'spiky' | 'rect' | 'bg';
+export type DialogueShape = 'auto' | 'ellipse' | 'diamond' | 'block';
 
 export interface TextBlock {
   id: string;
+  /** Tọa độ chuẩn hóa [ymin, xmin, ymax, xmax] thang 0..1000 */
   box: [number, number, number, number];
   shape?: BubbleShape;
   originalText: string;
   reading: string;
   translatedText: string;
   notes: string;
+  /** Độ lệch vị trí thẻ ở chế độ Callout 2 lề */
   customOffset?: { dx: number; dy: number };
+  /** Các thuộc tính riêng cho chế độ Typeset (điền chữ trực tiếp lên tranh đã xóa/redraw) */
+  isBackgroundText?: boolean;
+  typesetCenter?: { xNorm: number; yNorm: number; wNorm: number; hNorm: number };
+  typesetOffset?: { dx: number; dy: number };
+  textShape?: DialogueShape;
+  fontFamily?: string;
+  fontSize?: number;
+  textColor?: string;
+  strokeColor?: string;
+  strokeWidth?: number;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  lineHeight?: number;
 }
 
 export interface MangaPage {
@@ -24,6 +41,8 @@ export interface MangaPage {
   height: number;
   getOriginalDataUrl: () => Promise<string>;
   getThumbnailDataUrl: () => Promise<string>;
+  /** Ảnh sau khi xóa thoại nền đơn sắc + Gemini AI Redraw chữ trên nền tranh */
+  cleanedDataUrl?: string;
   blocks: TextBlock[];
   status: 'idle' | 'processing' | 'done' | 'error';
   errorMessage?: string;
@@ -70,10 +89,12 @@ export interface StoryContext {
 
 export interface AppSettings {
   geminiApiKey: string;
-  /** Danh sách nhiều API Key dự phòng tự động chuyển đổi khi key lỗi/hết hạn mức */
   geminiApiKeys: string[];
   activeApiKeyIndex: number;
   geminiModel: string;
+  /** Model Gemini tạo/chỉnh sửa ảnh dùng cho AI Redraw nền tranh */
+  redrawModel: string;
+  defaultTypesetFont: string;
   genre: MangaGenreId;
   sourceLang: string;
   targetLang: string;
@@ -92,6 +113,15 @@ export interface AppSettings {
   defaultExportRoot: string;
 }
 
+export const TYPESET_FONTS = [
+  { label: 'Patrick Hand (Thoại Manga chuẩn)', value: 'Patrick Hand' },
+  { label: 'Shantell Sans (Nét vẽ tay đẹp)', value: 'Shantell Sans' },
+  { label: 'Mali (Dễ thương / Đời thường)', value: 'Mali' },
+  { label: 'Be Vietnam Pro (Hộp dẫn / Sắc nét)', value: 'Be Vietnam Pro' },
+  { label: 'Comic Neue (Comic cổ điển)', value: 'Comic Neue' },
+  { label: 'Bangers (Hét lớn / SFX)', value: 'Bangers' },
+];
+
 export const DEFAULT_CUSTOM_RULES =
   'TUYỆT ĐỐI CẤM dùng "mày" - "tao" giữa nhân vật nam và nhân vật nữ trong mọi tình huống (kể cả khi tiếng Nhật dùng 俺/お前/あんた/てめえ thì vẫn dịch là anh-em, tôi-cậu, tôi-cô hoặc tôi-anh).';
 
@@ -100,6 +130,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKeys: [],
   activeApiKeyIndex: 0,
   geminiModel: 'gemini-4-hydrogen',
+  redrawModel: 'gemini-nano-banana-3',
+  defaultTypesetFont: 'Patrick Hand',
   genre: 'general',
   sourceLang: 'Tự động phát hiện (Nhật / Anh / Trung / Hàn)',
   targetLang: 'Tiếng Việt',
