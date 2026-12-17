@@ -21,16 +21,13 @@ export interface DetectedBubbleRegion {
   selected: boolean;
   isDark: boolean;
   bgColor: [number, number, number];
-  /** Vùng lấy mẫu trên tọa độ pixel ảnh gốc */
   fx: number;
   fy: number;
   fw: number;
   fh: number;
   cols: number;
   rows: number;
-  /** Mask gốc toàn bộ ruột bóng thoại (chưa co né viền) */
   rawMask: Uint8Array | null;
-  /** Vùng dự phòng khi bóng thoại bị cắt hở ở mép trang */
   fallbackRect?: { x: number; y: number; w: number; h: number; isRect: boolean };
   center?: { xNorm: number; yNorm: number; wNorm: number; hNorm: number };
 }
@@ -55,9 +52,6 @@ export function rgbToHex(r: number, g: number, b: number): string {
     .join('')}`;
 }
 
-/**
- * Co (erode) mask vào bên trong theo bán kính để NÉ VIỀN ĐEN BÓNG THOẠI an toàn
- */
 export function erodeMask(mask: Uint8Array, cols: number, rows: number, radius: number): Uint8Array {
   if (radius <= 0) return mask;
   let cur = mask;
@@ -77,9 +71,6 @@ export function erodeMask(mask: Uint8Array, cols: number, rows: number, radius: 
   return cur;
 }
 
-/**
- * Dò tìm ruột bóng thoại hữu cơ (từ Afang tool)
- */
 function detectBalloonInteriorRaw(
   rgba: Uint8ClampedArray,
   cols: number,
@@ -270,10 +261,6 @@ function sampleSolidRimBackground(
   };
 }
 
-/**
- * BƯỚC XÁC ĐỊNH Ô THOẠI (KHÔNG XÓA NGAY):
- * Trả về danh sách các vùng ô thoại đã nhận diện được (né viền) để hiển thị xem trước cho người dùng duyệt!
- */
 export async function detectBubbleRegionsForPreview(
   baseDataUrl: string,
   blocks: TextBlock[]
@@ -290,7 +277,6 @@ export async function detectBubbleRegionsForPreview(
   const results: DetectedBubbleRegion[] = [];
 
   blocks.forEach((b, idx) => {
-    // Bỏ qua chữ nằm trên nền tranh ('bg') vì vùng đó nên dùng công cụ Redraw vẽ tay/chữ nhật
     if (b.shape === 'bg') return;
 
     const [ymin, xmin, ymax, xmax] = b.box;
@@ -327,12 +313,7 @@ export async function detectBubbleRegionsForPreview(
         selected: true,
         isDark: interior.isDark,
         bgColor: interior.bgColor,
-        fx,
-        fy,
-        fw,
-        fh,
-        cols,
-        rows,
+        fx, fy, fw, fh, cols, rows,
         rawMask: interior.rawMask,
         center: {
           xNorm: ((fx + (interior.center.cx / cols) * fw) / imgW) * 1000,
@@ -352,12 +333,8 @@ export async function detectBubbleRegionsForPreview(
         selected: true,
         isDark: rim.isDark,
         bgColor: rim.color,
-        fx: Math.floor(bx),
-        fy: Math.floor(by),
-        fw: Math.ceil(bw),
-        fh: Math.ceil(bh),
-        cols: 1,
-        rows: 1,
+        fx: Math.floor(bx), fy: Math.floor(by), fw: Math.ceil(bw), fh: Math.ceil(bh),
+        cols: 1, rows: 1,
         rawMask: null,
         fallbackRect: { x: bx, y: by, w: bw, h: bh, isRect: b.shape === 'rect' },
       });
@@ -367,10 +344,6 @@ export async function detectBubbleRegionsForPreview(
   return results;
 }
 
-/**
- * BƯỚC XÓA THOẠI SAU KHI NGƯỜI DÙNG DUYỆT:
- * Chỉ xóa đúng những ô thoại đang được tick chọn, co vào trong đúng insetPx để né sạch viền bóng thoại!
- */
 export async function applyApprovedBubbleClean(
   baseDataUrl: string,
   regions: DetectedBubbleRegion[],
@@ -425,9 +398,7 @@ export async function applyApprovedBubbleClean(
           fb.y + fb.h / 2,
           Math.max(4, fb.w / 2 - pad),
           Math.max(4, fb.h / 2 - pad),
-          0,
-          0,
-          Math.PI * 2
+          0, 0, Math.PI * 2
         );
       }
       ctx.fill();
@@ -438,7 +409,6 @@ export async function applyApprovedBubbleClean(
   return canvas.toDataURL('image/png');
 }
 
-/** Hút mã màu #RRGGBB tại 1 tọa độ pixel trên ảnh (cho công cụ Tẩy thủ công) */
 export async function samplePixelHexFromImage(
   imageDataUrl: string,
   natX: number,
@@ -456,11 +426,11 @@ export async function samplePixelHexFromImage(
   return rgbToHex(d[0], d[1], d[2]);
 }
 
-/** Gọi Gemini Image Editing API (Nano Banana 3 / 2.1 / 3.1 Flash Image) với Đa API Key Auto-Failover */
 async function callGeminiImageRedraw(
   cropBase64: string,
   maskBase64: string,
   settings: AppSettings,
+  customInstruction?: string,
   onKeySwitched?: (newIdx: number, total: number, masked: string) => void
 ): Promise<string> {
   const keys = getAllApiKeys(settings);
@@ -470,8 +440,12 @@ async function callGeminiImageRedraw(
   const isNano3 = model.includes('nano-banana-3');
   const startIdx = ((settings.activeApiKeyIndex || 0) % keys.length + keys.length) % keys.length;
 
-  const prompt =
-    'Remove ALL text, Japanese/Chinese/Korean/English lettering, furigana, and sound effects inside the masked area of this manga image. Seamlessly redraw and reconstruct the original manga artwork, screentones, lines, hair, clothing, and background behind the removed text so it looks 100% hand-drawn by the original manga artist. Preserve everything outside the mask untouched. Do NOT add any new text.';
+  const extra = customInstruction?.trim()
+    ? `\nSpecific user instruction for the masked area: ${customInstruction.trim()}`
+    : '';
+
+  // Prompt tổng quát: Vẽ lại BẤT KỲ vùng chọn nào cho khớp hoàn toàn với vùng xung quanh (không chỉ xóa chữ!)
+  const prompt = `Inpaint and seamlessly redraw everything inside the masked area of this manga/comic artwork so it blends 100% naturally with the surrounding region. Completely remove any unwanted elements inside the mask (including text, sound effects, censor bars, mosaics, watermarks, symbols, logos, scratches, or blemishes) and reconstruct the hidden lines, screentones, shading, hair, clothing, anatomy, and background textures in the exact hand-drawn art style of the surrounding panel. Preserve every single pixel outside the masked region untouched. Do NOT add any text, watermarks, or borders.${extra}`;
 
   const errors: string[] = [];
 
@@ -505,7 +479,7 @@ async function callGeminiImageRedraw(
         safetySettings: useOffSafety ? SAFETY_OFF : SAFETY_BLOCK_NONE,
         generationConfig: {
           responseModalities: ['TEXT', 'IMAGE'],
-          temperature: 0.2,
+          temperature: 0.25,
         },
       };
     };
@@ -559,14 +533,15 @@ async function callGeminiImageRedraw(
 }
 
 /**
- * REDRAW VÙNG TỰ CHỌN BẰNG CHUỘT (Hình chữ nhật hoặc Khoanh vùng tự do Lasso):
- * Cắt vùng đệm ngữ cảnh -> gửi Gemini Image Redraw API -> ghép ngược chỉ đúng vùng chọn (mờ viền 3.5px)!
+ * REDRAW BẤT KỲ VÙNG NÀO BẰNG CHUỘT (Hình chữ nhật hoặc Vẽ vòng tròn/khoanh vùng tự do):
+ * Cắt vùng đệm ngữ cảnh xung quanh -> gửi Gemini Redraw -> ghép ngược mờ viền khớp tự nhiên!
  */
 export async function redrawCustomRegion(
   baseDataUrl: string,
   selection: CustomRedrawSelection,
   settings: AppSettings,
-  onKeySwitched?: (newIdx: number, total: number, masked: string) => void
+  onKeySwitched?: (newIdx: number, total: number, masked: string) => void,
+  customInstruction?: string
 ): Promise<string> {
   const img = await loadImage(baseDataUrl);
   const imgW = img.naturalWidth;
@@ -601,8 +576,8 @@ export async function redrawCustomRegion(
   const selH = maxY - minY;
   if (selW < 8 || selH < 8) throw new Error('Vùng chọn quá nhỏ để Redraw.');
 
-  // Thêm khung đệm ngữ cảnh xung quanh để AI nhìn thấy nét vẽ & screentone lân cận
-  const pad = Math.min(220, Math.max(56, Math.round(Math.max(selW, selH) * 0.35)));
+  // Vùng đệm ngữ cảnh rộng để AI nhìn thấy toàn bộ nét vẽ & màu sắc xung quanh
+  const pad = Math.min(240, Math.max(64, Math.round(Math.max(selW, selH) * 0.4)));
   const cx = Math.max(0, minX - pad);
   const cy = Math.max(0, minY - pad);
   const cw = Math.min(imgW - cx, selW + pad * 2);
@@ -618,7 +593,7 @@ export async function redrawCustomRegion(
   cropCanvas.getContext('2d')!.drawImage(pageCanvas, cx, cy, cw, ch, 0, 0, sendW, sendH);
   const cropBase64 = cropCanvas.toDataURL('image/png').split(',')[1] || '';
 
-  const traceSelectionPath = (targetCtx: CanvasRenderingContext2D, s: number) => {
+  const tracePath = (targetCtx: CanvasRenderingContext2D, s: number) => {
     targetCtx.beginPath();
     if (selection.mode === 'rect') {
       targetCtx.roundRect((minX - cx) * s, (minY - cy) * s, selW * s, selH * s, 6);
@@ -633,7 +608,6 @@ export async function redrawCustomRegion(
     }
   };
 
-  // Tạo Binary Mask đúng hình chữ nhật hoặc đúng đường khoanh tự do
   const maskSendCanvas = document.createElement('canvas');
   maskSendCanvas.width = sendW;
   maskSendCanvas.height = sendH;
@@ -641,14 +615,19 @@ export async function redrawCustomRegion(
   mctx.fillStyle = '#000000';
   mctx.fillRect(0, 0, sendW, sendH);
   mctx.fillStyle = '#ffffff';
-  traceSelectionPath(mctx, scale);
+  tracePath(mctx, scale);
   mctx.fill();
   const maskBase64 = maskSendCanvas.toDataURL('image/png').split(',')[1] || '';
 
-  const redrawnDataUrl = await callGeminiImageRedraw(cropBase64, maskBase64, settings, onKeySwitched);
+  const redrawnDataUrl = await callGeminiImageRedraw(
+    cropBase64,
+    maskBase64,
+    settings,
+    customInstruction,
+    onKeySwitched
+  );
   const redrawnImg = await loadImage(redrawnDataUrl);
 
-  // Ghép ngược CHỈ ĐÚNG VÙNG VỪA CHỌN (làm mềm viền 3.5px) lên ảnh gốc -> phần ngoài không đổi 1 pixel!
   const patchCanvas = document.createElement('canvas');
   patchCanvas.width = cw;
   patchCanvas.height = ch;
@@ -661,7 +640,7 @@ export async function redrawCustomRegion(
   const actx = alphaMask.getContext('2d')!;
   actx.filter = 'blur(3.5px)';
   actx.fillStyle = '#ffffff';
-  traceSelectionPath(actx, 1);
+  tracePath(actx, 1);
   actx.fill();
 
   pctx.globalCompositeOperation = 'destination-in';
