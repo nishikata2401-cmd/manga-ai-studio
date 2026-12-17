@@ -1,10 +1,10 @@
 import JSZip from 'jszip';
 import { resolveReaderBgColor } from '../data/mangaGenres';
-import { AppSettings, MangaPage, StoryContext, ViewMode } from '../types/manga';
+import { AppSettings, DialogueShape, MangaPage, StoryContext, ViewMode } from '../types/manga';
 import { computeCalloutLayout } from '../utils/calloutLayout';
+import { preferredLines, shapedDialogue } from '../utils/lettering';
 import { CachedBookRecord } from './cacheService';
 
-// Khai báo tối giản kiểu File System Access API để TypeScript biên dịch sạch 100%
 interface WritableFileLike {
   write: (data: Blob | string) => Promise<void>;
   close: () => Promise<void>;
@@ -105,34 +105,108 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxW: number): string[] {
   const out: string[] = [];
   for (const para of text.split('\n')) {
-    if (!para.trim()) {
-      out.push('');
-      continue;
-    }
+    if (!para.trim()) { out.push(''); continue; }
     const words = para.split(/\s+/);
     let cur = '';
     for (const w of words) {
       const test = cur ? `${cur} ${w}` : w;
-      if (ctx.measureText(test).width > maxW && cur) {
-        out.push(cur);
-        cur = w;
-      } else {
-        cur = test;
-      }
+      if (ctx.measureText(test).width > maxW && cur) { out.push(cur); cur = w; }
+      else cur = test;
     }
     if (cur) out.push(cur);
   }
   return out;
 }
 
+/** Kết xuất trang đã Xóa thoại / Redraw + Điền chữ dịch dàn bầu dục ở độ phân giải gốc 100% */
+async function renderTypesetPageBlob(page: MangaPage, settings: AppSettings): Promise<Blob> {
+  const img = await loadImage(page.cleanedDataUrl!);
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(img, 0, 0);
+
+  for (const b of page.blocks) {
+    const raw = b.translatedText.trim();
+    if (!raw) continue;
+
+    const [ymin, xmin, ymax, xmax] = b.box;
+    const cxNorm = b.typesetCenter ? b.typesetCenter.xNorm : (xmin + xmax) / 2;
+    const cyNorm = b.typesetCenter ? b.typesetCenter.yNorm : (ymin + ymax) / 2;
+    const wNorm = b.typesetCenter ? b.typesetCenter.wNorm : xmax - xmin;
+    const hNorm = b.typesetCenter ? b.typesetCenter.hNorm : ymax - ymin;
+
+    const boxW = Math.max(24, (wNorm / 1000) * w);
+    const boxH = Math.max(24, (hNorm / 1000) * h);
+    const fontFamily = b.fontFamily || settings.defaultTypesetFont || 'Patrick Hand';
+    const fontSize = b.fontSize || 24;
+    const fontWeight = b.fontWeight || (b.isBackgroundText ? 'bold' : 'normal');
+    const fontStyle = b.fontStyle || 'normal';
+    const lineHeight = b.lineHeight || 1.18;
+
+    ctx.save();
+    ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px "${fontFamily}", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    let formatted = raw;
+    if (!raw.includes('\n')) {
+      const shape: DialogueShape = b.textShape || (b.shape === 'rect' ? 'block' : 'ellipse');
+      const measure = (word: string) => ctx.measureText(word).width;
+      const safeW = Math.max(24, boxW * 0.88);
+      const safeH = Math.max(20, boxH * 0.88);
+      const maxFitH = Math.max(1, Math.floor(safeH / Math.max(1, fontSize * lineHeight)));
+      const estByWidth = Math.max(1, Math.ceil(measure(raw) / safeW));
+      const goal = Math.max(estByWidth, Math.min(maxFitH, preferredLines(raw)));
+      formatted = shapedDialogue(raw, shape, goal, measure);
+    }
+
+    const lines = formatted.split('\n');
+    const stepY = fontSize * lineHeight;
+    const totalH = (lines.length - 1) * stepY;
+
+    const cx = (cxNorm / 1000) * w + (b.typesetOffset?.dx || 0);
+    const cy = (cyNorm / 1000) * h + (b.typesetOffset?.dy || 0);
+    const startY = cy - totalH / 2;
+
+    lines.forEach((line, i) => {
+      const y = startY + i * stepY;
+      if ((b.strokeWidth ?? 0) > 0 && b.strokeColor && b.strokeColor !== 'transparent') {
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
+        ctx.lineWidth = (b.strokeWidth || 0) * 2;
+        ctx.strokeStyle = b.strokeColor;
+        ctx.strokeText(line, cx, y);
+      }
+      ctx.fillStyle = b.textColor || '#111111';
+      ctx.fillText(line, cx, y);
+    });
+    ctx.restore();
+  }
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Không thể tạo ảnh PNG.'))), 'image/png');
+  });
+}
+
 /**
- * Render 1 trang truyện đã dịch kèm thẻ dịch 2 bên lề ra PNG sắc nét để lưu trữ / đọc offline
+ * Kết xuất trang truyện ra PNG:
+ * - Nếu trang đã chạy Xóa thoại / AI Redraw -> xuất bản Typeset trực tiếp siêu nét!
+ * - Nếu trang chỉ dịch Callout 2 lề -> xuất ảnh kèm thẻ dịch 2 bên lề!
  */
 export async function renderCalloutPageBlob(
   page: MangaPage,
   viewMode: ViewMode,
   settings: AppSettings
 ): Promise<Blob> {
+  if (page.cleanedDataUrl) {
+    return renderTypesetPageBlob(page, settings);
+  }
+
   const origUrl = await page.getOriginalDataUrl();
   const img = await loadImage(origUrl);
 
@@ -151,24 +225,12 @@ export async function renderCalloutPageBlob(
   canvas.height = pageH + padY * 2;
   const ctx = canvas.getContext('2d')!;
 
-  // Vẽ màu nền đọc truyện
   ctx.fillStyle = resolveReaderBgColor(settings.readerThemeId, settings.customBgColor);
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  // Vẽ ảnh trang truyện gốc ở chính giữa
   ctx.drawImage(img, padX, padY, pageW, pageH);
 
-  // Vẽ các thẻ dịch ở 2 bên lề (không vẽ dây nối & không đè khung lên tranh gốc)
   const fontSize = Math.max(13, Math.round(settings.cardFontSize * 1.1));
-  const callouts = computeCalloutLayout(
-    page.blocks,
-    pageW,
-    pageH,
-    cardW,
-    marginGap,
-    exportMode,
-    fontSize
-  );
+  const callouts = computeCalloutLayout(page.blocks, pageW, pageH, cardW, marginGap, exportMode, fontSize);
 
   for (const c of callouts) {
     const x = padX + c.cardX;
@@ -179,28 +241,15 @@ export async function renderCalloutPageBlob(
     const sections: Array<{ lines: string[]; color: string; size: number; bold?: boolean }> = [];
     if (exportMode === 'bilingual' && c.block.originalText) {
       ctx.font = `600 ${fontSize}px sans-serif`;
-      sections.push({
-        lines: wrapLines(ctx, c.block.originalText, maxTextW),
-        color: '#fde68a',
-        size: fontSize,
-        bold: true,
-      });
+      sections.push({ lines: wrapLines(ctx, c.block.originalText, maxTextW), color: '#fde68a', size: fontSize, bold: true });
       if (c.block.reading) {
         ctx.font = `400 ${Math.max(11, fontSize - 2)}px sans-serif`;
-        sections.push({
-          lines: wrapLines(ctx, c.block.reading, maxTextW),
-          color: '#7dd3fc',
-          size: Math.max(11, fontSize - 2),
-        });
+        sections.push({ lines: wrapLines(ctx, c.block.reading, maxTextW), color: '#7dd3fc', size: Math.max(11, fontSize - 2) });
       }
     }
 
     ctx.font = `400 ${fontSize}px sans-serif`;
-    sections.push({
-      lines: wrapLines(ctx, c.block.translatedText, maxTextW),
-      color: '#f8fafc',
-      size: fontSize,
-    });
+    sections.push({ lines: wrapLines(ctx, c.block.translatedText, maxTextW), color: '#f8fafc', size: fontSize });
 
     let cardH = innerPad * 2;
     sections.forEach((sec, idx) => {
@@ -232,10 +281,7 @@ export async function renderCalloutPageBlob(
   }
 
   return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) resolve(blob);
-      else reject(new Error('Không thể tạo ảnh PNG.'));
-    }, 'image/png');
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Không thể tạo ảnh PNG.'))), 'image/png');
   });
 }
 
@@ -245,10 +291,7 @@ export function buildBilingualScriptText(
   storyContext?: StoryContext | null
 ): string {
   const lines: string[] = [`=== ${bookTitle} ===`, ''];
-
-  if (storyContext?.summary) {
-    lines.push('[TÓM TẮT CỐT TRUYỆN]', storyContext.summary, '');
-  }
+  if (storyContext?.summary) lines.push('[TÓM TẮT CỐT TRUYỆN]', storyContext.summary, '');
 
   for (const p of pages) {
     if (p.blocks.length === 0) continue;
@@ -261,7 +304,6 @@ export function buildBilingualScriptText(
     });
     lines.push('');
   }
-
   return lines.join('\n');
 }
 
@@ -294,9 +336,6 @@ function buildJsonPayload(
   return JSON.stringify(payload, null, 2);
 }
 
-/**
- * Lưu trực tiếp vào thư mục con <A> nằm trong thư mục gốc đã chọn (VD: C:\Users\Admin\Downloads\Manga\Translated\<A>)
- */
 export async function saveDirectlyToFolder(
   rootDir: DirHandleLike,
   bookKey: string,
@@ -328,25 +367,15 @@ export async function saveDirectlyToFolder(
 
   if (opts.includeJson) {
     onProgress(`Đang ghi ${safeA}.manga-trans.json...`);
-    await writeFile(
-      targetDir,
-      `${safeA}.manga-trans.json`,
-      buildJsonPayload(bookKey, bookTitle, pages, storyContext)
-    );
+    await writeFile(targetDir, `${safeA}.manga-trans.json`, buildJsonPayload(bookKey, bookTitle, pages, storyContext));
   }
-
   if (opts.includeScriptTxt) {
     onProgress(`Đang ghi ${safeA}_song_ngu.txt...`);
-    await writeFile(
-      targetDir,
-      `${safeA}_song_ngu.txt`,
-      buildBilingualScriptText(bookTitle, pages, storyContext)
-    );
+    await writeFile(targetDir, `${safeA}_song_ngu.txt`, buildBilingualScriptText(bookTitle, pages, storyContext));
   }
-
   if (opts.includeRenderedImages) {
     const targets = opts.onlyTranslatedImages
-      ? pages.filter((p) => p.blocks.length > 0 || p.status === 'done')
+      ? pages.filter((p) => p.blocks.length > 0 || p.status === 'done' || Boolean(p.cleanedDataUrl))
       : pages;
     const pad = String(pages.length).length + 1;
     for (let i = 0; i < targets.length; i++) {
@@ -357,13 +386,9 @@ export async function saveDirectlyToFolder(
       await writeFile(targetDir, `${String(p.index + 1).padStart(pad, '0')}_${base}.png`, blob);
     }
   }
-
   return `${rootDir.name}\\${safeA}`;
 }
 
-/**
- * Xuất gói .ZIP mang đúng tên <A>.zip chứa trọn bộ file bên trong thư mục <A>/
- */
 export async function exportAsZipPackage(
   bookKey: string,
   bookTitle: string,
@@ -382,15 +407,13 @@ export async function exportAsZipPackage(
     onProgress('Đang đóng gói dữ liệu dịch JSON...');
     folder.file(`${safeA}.manga-trans.json`, buildJsonPayload(bookKey, bookTitle, pages, storyContext));
   }
-
   if (opts.includeScriptTxt) {
     onProgress('Đang đóng gói kịch bản song ngữ...');
     folder.file(`${safeA}_song_ngu.txt`, buildBilingualScriptText(bookTitle, pages, storyContext));
   }
-
   if (opts.includeRenderedImages) {
     const targets = opts.onlyTranslatedImages
-      ? pages.filter((p) => p.blocks.length > 0 || p.status === 'done')
+      ? pages.filter((p) => p.blocks.length > 0 || p.status === 'done' || Boolean(p.cleanedDataUrl))
       : pages;
     const pad = String(pages.length).length + 1;
     for (let i = 0; i < targets.length; i++) {
