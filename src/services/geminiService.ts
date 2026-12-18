@@ -31,7 +31,6 @@ const SAFETY_BLOCK_NONE = [
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
 ];
 
-/** Lấy danh sách toàn bộ API Key hợp lệ (gộp cả geminiApiKeys lẫn geminiApiKey cũ) */
 export function getAllApiKeys(settings: AppSettings): string[] {
   const list = [...(settings.geminiApiKeys || [])];
   if (settings.geminiApiKey?.trim() && !list.includes(settings.geminiApiKey.trim())) {
@@ -64,7 +63,9 @@ async function callSingleKey(
     };
     if (useThinkingConfig && options.fastMode) {
       const lower = model.toLowerCase();
-      if (lower.includes('gemini-3') || lower.includes('gemini-4')) {
+      if (lower.includes('helium')) {
+        generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
+      } else if (lower.includes('gemini-3') || lower.includes('gemini-4')) {
         generationConfig.thinkingConfig = { thinkingLevel: 'low' };
       }
     }
@@ -91,11 +92,9 @@ async function callSingleKey(
 
   if (res.status === 400) {
     const firstErrText = await res.text();
-    // Nếu chính bản thân API Key bị sai -> chuyển ngay sang Key tiếp theo!
     if (/API_KEY_INVALID|API key not valid/i.test(firstErrText)) {
       return { retryableWithNextKey: true, error: 'API Key không hợp lệ (API_KEY_INVALID).' };
     }
-    // Ngược lại thử bỏ thinkingConfig & OFF
     res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -159,9 +158,6 @@ async function callSingleKey(
   return { text };
 }
 
-/**
- * Tự động xoay vòng toàn bộ danh sách API Key khi Key hiện tại gặp lỗi 429/403/401/hết quota
- */
 async function callGeminiWithFailover(
   settings: AppSettings,
   parts: Array<Record<string, unknown>>,
