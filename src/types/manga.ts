@@ -18,7 +18,6 @@ export interface TextBlock {
   isBackgroundText?: boolean;
   typesetCenter?: { xNorm: number; yNorm: number; wNorm: number; hNorm: number };
   typesetOffset?: { dx: number; dy: number };
-  /** Kích thước khung thoại do người dùng kéo thả (tính theo pixel ảnh gốc) */
   typesetSize?: { w: number; h?: number };
   textAlign?: 'left' | 'center' | 'right';
   textShape?: DialogueShape;
