@@ -106,7 +106,6 @@ export const DEFAULT_SETTINGS = {
   strictNoMayTao: true,
   includeStudyNotes: true,
   viewMode: 'vi',
-  /** Khung dịch to gấp đôi mặc định (420px, chữ 16px) — có thể kéo góc thay đổi tùy ý */
   defaultCardWidth: 420,
   cardFontSize: 16,
   cardOpacity: 0.93,
