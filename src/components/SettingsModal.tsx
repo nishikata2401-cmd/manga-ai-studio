@@ -24,6 +24,7 @@ interface SettingsModalProps {
 }
 
 const PRESET_MODELS = [
+  'gemini-helium',
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-3.6-flash',
@@ -121,7 +122,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const allModels = Array.from(new Set([...fetchedModels, ...PRESET_MODELS]));
+  const allModels = Array.from(new Set([...PRESET_MODELS, ...fetchedModels]));
   const activeGenre = getGenrePreset(settings.genre);
 
   return (
@@ -233,7 +234,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </datalist>
             <div className="flex flex-wrap gap-1.5">
-              {(fetchedModels.length > 0 ? fetchedModels.slice(0, 8) : PRESET_MODELS).map((id) => (
+              {(fetchedModels.length > 0
+                ? Array.from(new Set(['gemini-helium', 'gemini-4-hydrogen', ...fetchedModels])).slice(0, 9)
+                : PRESET_MODELS
+              ).map((id) => (
                 <button
                   key={id}
                   type="button"
@@ -254,7 +258,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Model AI Redraw nền tranh & Font Typeset */}
           <div className="p-3.5 rounded-xl bg-zinc-950/90 border border-amber-500/30 space-y-2.5 text-xs">
             <span className="font-bold text-amber-300 flex items-center gap-1.5">
-              <Paintbrush className="w-4 h-4" /> Model Gemini AI Redraw (Xóa chữ trên nền tranh &amp; vẽ lại nền)
+              <Paintbrush className="w-4 h-4" /> Model Gemini AI Redraw (Vẽ lại vùng chọn khớp nền)
             </span>
             <input
               type="text"
@@ -280,7 +284,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </div>
             <div className="pt-1">
-              <label className="block text-[11px] text-zinc-400 mb-1">Font chữ Typeset mặc định (khi điền vào bóng thoại)</label>
+              <label className="block text-[11px] text-zinc-400 mb-1">Font chữ Typeset mặc định</label>
               <select
                 value={settings.defaultTypesetFont}
                 onChange={(e) => onChange({ ...settings, defaultTypesetFont: e.target.value })}
